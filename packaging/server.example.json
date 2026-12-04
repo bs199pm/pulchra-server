@@ -1,0 +1,8 @@
+{
+  "bind": "127.0.0.1:8080",
+  "public_origin": "https://CHANGE-ME.example",
+  "network_id": "REPLACE_WITH_64_LOWERCASE_HEX_DIGITS",
+  "blob_dir": "C:/PulchraData/blobs",
+  "database_url": "postgresql://pulchra:REPLACE_PASSWORD@127.0.0.1:5432/pulchra",
+  "behind_tls_proxy": true
+}

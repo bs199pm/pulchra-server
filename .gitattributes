@@ -1,0 +1,2 @@
+# Preserve exact source/vector bytes used by recorded provenance hashes.
+* -text

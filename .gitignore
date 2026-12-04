@@ -1,0 +1,33 @@
+/test-results/
+/server.local.json
+__pycache__/
+# target is a regular build guard sentinel, not a build output directory.
+
+/dist/
+
+# Local credentials and operator configuration
+.env
+.env.*
+!.env.example
+*.local.json
+*.pem
+*.key
+
+/.package-work/
+
+# Private local verification files; excluded from the public repository.
+/tests/
+/test-support/
+/examples/
+/tools/backup_restore.py
+/tools/check_auth.py
+/tools/check_client.py
+/tools/check_contract.py
+/tools/check_lifecycle.py
+/tools/check_storage.py
+/tools/check_windows_installer.py
+/tools/fault_proxy.py
+/tools/finalize_release.py
+/tools/health_probe.py
+/tools/qualify_release.py
+/tools/resource_probe.py
