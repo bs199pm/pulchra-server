@@ -33,6 +33,17 @@ ShowInstDetails nevershow
   ${EndIf}
 !macroend
 
+!macro UpdateTask action
+  nsExec::ExecToStack '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$INSTDIR\update-server.ps1" ${action}'
+  Pop $0
+  Pop $1
+  ${If} $0 != 0
+    MessageBox MB_ICONSTOP "Pulchra Server automatic updates could not be configured.$\r$\n$1" /SD IDOK
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
+!macroend
+
 !macro SingleInstance
   System::Call 'kernel32::CreateMutexW(p 0,i 0,w "Local\PulchraServerSetup") p.r0 ?e'
   Pop $1
@@ -82,6 +93,10 @@ Section
   WriteRegStr HKCU "${APPKEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKCU "${APPKEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
   !insertmacro Lifecycle Start
+  FileOpen $0 "$INSTDIR\installed-version" w
+  FileWrite $0 "${VERSION}"
+  FileClose $0
+  !insertmacro UpdateTask Register
   WriteRegStr HKCU "${RUNKEY}" "PulchraServer" '"${PS}" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$INSTDIR\local-server.ps1" Start'
   CreateShortcut "$SMPROGRAMS\Pulchra Server address.lnk" "$INSTDIR\Server address.txt"
 SectionEnd
@@ -91,12 +106,17 @@ Section "Uninstall"
   StrCpy $INSTDIR "$LOCALAPPDATA\PulchraServer"
   IfFileExists "$INSTDIR\installer-v1" +2
   Abort
+  !insertmacro UpdateTask Unregister
   !insertmacro Lifecycle Erase
   DeleteRegValue HKCU "${RUNKEY}" "PulchraServer"
   Delete "$SMPROGRAMS\Pulchra Server address.lnk"
   !include "${REMOVALS}"
   Delete "$INSTDIR\Server address.txt"
   Delete "$INSTDIR\lifecycle.lock"
+  Delete "$INSTDIR\update.lock"
+  Delete "$INSTDIR\update.log"
+  Delete "$INSTDIR\update-download.exe"
+  Delete "$INSTDIR\installed-version"
   Delete "$INSTDIR\installer-v1"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"

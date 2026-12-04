@@ -108,6 +108,7 @@ def build(binary, version, expected_hash):
         for name in ('LICENSE-MIT', 'LICENSE-APACHE'):
             shutil.copyfile(ROOT/name, app/name)
         shutil.copyfile(ROOT/'packaging/local-server.ps1', app/'local-server.ps1')
+        shutil.copyfile(ROOT/'packaging/update-server.ps1', app/'update-server.ps1')
         programs = {'postgres.exe','pg_ctl.exe','initdb.exe','psql.exe'}
         with zipfile.ZipFile(bundle) as z:
             for entry in z.infolist():
