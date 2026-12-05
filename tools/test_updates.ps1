@@ -13,12 +13,16 @@ try {
     try {$digest=[BitConverter]::ToString($sha.ComputeHash($script:payload)).Replace('-','').ToLowerInvariant()} finally {$sha.Dispose()}
     $script:release=[pscustomobject]@{tag_name='v0.1.10';draft=$false;prerelease=$false;assets=@(
         [pscustomobject]@{name='pulchra-server-0.1.10-windows-x86_64-setup.exe';state='uploaded';size=$script:payload.Length;
-            digest="sha256:$digest";browser_download_url='https://github.com/bs199pm/pulchra-server/releases/download/v0.1.10/pulchra-server-0.1.10-windows-x86_64-setup.exe'})}
+            digest="sha256:$digest";browser_download_url='https://github.com/bs199pm/pulchra-server/releases/download/v0.1.10/pulchra-server-0.1.10-windows-x86_64-setup.exe'},
+        [pscustomobject]@{name='pulchra-server-0.1.10-linux-x86_64.tar.gz';state='uploaded'})}
     $script:installs=0
     $script:offline=$false
     $script:installerExit=0
     function Invoke-RestMethod {param($Uri,$Headers,$TimeoutSec,[switch]$UseBasicParsing) Assert ($Uri -eq 'https://api.github.com/repos/bs199pm/pulchra-server/releases/latest') 'Wrong GitHub repository';if($script:offline){throw 'Network unavailable'};return $script:release}
-    function Invoke-WebRequest {param($Uri,$Headers,$OutFile,$TimeoutSec,[switch]$UseBasicParsing) [IO.File]::WriteAllBytes($OutFile,$script:payload)}
+    function Invoke-WebRequest {param($Uri,$Headers,$OutFile,$TimeoutSec,[switch]$UseBasicParsing)
+        Assert ($Uri.EndsWith('-windows-x86_64-setup.exe')) 'Windows selected another platform'
+        [IO.File]::WriteAllBytes($OutFile,$script:payload)
+    }
     function Start-Process {param($FilePath,$ArgumentList,$WindowStyle,[switch]$Wait,[switch]$PassThru)
         Assert ($ArgumentList -eq '/S') 'Updater must install silently'
         Assert ($WindowStyle -eq 'Hidden') 'Installer must be hidden'

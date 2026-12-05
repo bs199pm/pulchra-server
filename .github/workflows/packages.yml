@@ -1,0 +1,95 @@
+name: Windows and Linux packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Shared release version (MAJOR.MINOR.PATCH)
+        required: true
+        type: string
+      publish:
+        description: Publish both packages as one stable release
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.97.1 --profile minimal
+      - name: Install Windows installer compiler
+        if: runner.os == 'Windows'
+        run: choco install nsis --no-progress -y
+      - name: Check guard
+        run: |
+          python tools/cargo_guard.py status
+          python tools/cargo_guard.py policy
+      - name: Check archive contract
+        run: |
+          python -m unittest discover -s tools -p test_package_release.py
+          python -m unittest discover -s tools -p test_publish_packages.py
+      - name: Package native server
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        shell: pwsh
+        run: python tools/package_release.py --version $env:RELEASE_VERSION
+      - name: Verify Windows platform selection
+        if: runner.os == 'Windows'
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/test_updates.ps1
+      - name: Verify real Linux automatic upgrade
+        if: runner.os == 'Linux'
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          PULCHRA_TEST_DATABASE: postgresql://postgres:update-fixture-only@127.0.0.1:55432/pulchra
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -d --name pulchra-update-test -p 127.0.0.1:55432:5432 -e POSTGRES_DB=pulchra -e POSTGRES_PASSWORD=update-fixture-only mirror.gcr.io/library/postgres:18-bookworm
+          trap 'docker stop pulchra-update-test' EXIT
+          for attempt in {1..30}; do
+            if docker exec pulchra-update-test pg_isready -U postgres -d pulchra; then break; fi
+            sleep 1
+          done
+          export PULCHRA_TEST_ARCHIVE="$PWD/dist/pulchra-server-${RELEASE_VERSION}-linux-x86_64.tar.gz"
+          python -m unittest discover -s tools -p test_linux_updates.py -v
+      - name: Check guard after build
+        if: always()
+        run: python tools/cargo_guard.py status
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pulchra-server-${{ matrix.os }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: package
+    if: inputs.publish
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pulchra-server-*
+          merge-multiple: true
+          path: dist
+      - name: Publish both verified packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_REVISION: ${{ github.sha }}
+        run: python3 tools/publish_packages.py --version "$RELEASE_VERSION" --revision "$RELEASE_REVISION"
