@@ -8,7 +8,11 @@ use crate::{auth::{self,Error,unavailable},channels,config::Config,storage};
 #[derive(Clone)]
 enum Hint {
     AuthorityChanged,
+    Insights {scope:Vec<u8>,root:Vec<u8>},
+    Report {case:Vec<u8>,root:Vec<u8>},
     Inbox,
+    Conversations,
+    Presence(Vec<u8>),
     BotCall {root:Vec<u8>,scope:Vec<u8>},
     CommandWindow(Vec<u8>),
     ChannelKey(Vec<u8>),
@@ -17,11 +21,31 @@ enum Hint {
 }
 type Listeners = HashMap<Vec<u8>,broadcast::Sender<Hint>>;
 #[derive(serde::Deserialize)]
-pub struct Options {signals:Option<bool>,inbox:Option<bool>,channel_keys:Option<bool>,bot_calls:Option<bool>,command_windows:Option<bool>}
+pub struct Options {detailed:Option<bool>,signals:Option<bool>,inbox:Option<bool>,channel_keys:Option<bool>,bot_calls:Option<bool>,command_windows:Option<bool>,conversations:Option<bool>,presence:Option<String>}
 #[derive(Clone,Default)]
-pub struct Changes(Arc<Mutex<Option<Listeners>>>);
+pub struct Changes(Arc<Mutex<Option<Listeners>>>,Arc<Mutex<HashMap<Vec<u8>,HashMap<Vec<u8>,usize>>>>);
+
+struct PresenceInterest {changes:Changes,device:Vec<u8>,identities:Vec<Vec<u8>>}
+impl Drop for PresenceInterest {
+    fn drop(&mut self){
+        let mut interests=self.changes.1.lock().unwrap();
+        for identity in &self.identities {
+            if let Some(devices)=interests.get_mut(identity){
+                if let Some(count)=devices.get_mut(&self.device){*count-=1;if *count==0{devices.remove(&self.device);}}
+                if devices.is_empty(){interests.remove(identity);}
+            }
+        }
+    }
+}
 
 impl Changes {
+    pub fn presence(&self,identity:&Vec<u8>){
+        let devices=self.1.lock().unwrap().get(identity).map(|devices|devices.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
+        let listeners=self.0.lock().unwrap();
+        for device in devices {
+            if let Some(tx)=listeners.as_ref().and_then(|listeners|listeners.get(&device)){let _=tx.send(Hint::Presence(identity.clone()));}
+        }
+    }
     pub async fn signal(&self,client:&tokio_postgres::Client,scope:&Vec<u8>,kind:&str,author:Vec<u8>,device:Vec<u8>){
         let online:Vec<_>=self.0.lock().unwrap().iter().flat_map(|listeners|listeners.keys().cloned()).collect();
         if online.is_empty(){return;}
@@ -70,12 +94,34 @@ async fn listen(config:&Config, changes:&Changes)->Result<(),()> {
             }
         }
     });
-    client.batch_execute("LISTEN pulchra_scope_change; LISTEN pulchra_authority_change; LISTEN pulchra_inbox_change; LISTEN pulchra_prekey_change; LISTEN pulchra_device_scope; LISTEN pulchra_bot_call; LISTEN pulchra_command_window").await.map_err(|_|())?;
+    client.batch_execute("LISTEN pulchra_insights_change; LISTEN pulchra_report_change; LISTEN pulchra_scope_change; LISTEN pulchra_authority_change; LISTEN pulchra_inbox_change; LISTEN pulchra_prekey_change; LISTEN pulchra_device_scope; LISTEN pulchra_bot_call; LISTEN pulchra_command_window; LISTEN pulchra_conversation_request").await.map_err(|_|())?;
     *changes.0.lock().unwrap()=Some(HashMap::new());
     while let Some((channel,id))=receiver.recv().await {
         let online:Vec<Vec<u8>>=changes.0.lock().unwrap().as_ref().unwrap().iter()
             .filter(|(_,tx)|tx.receiver_count()>0).map(|(id,_)|id.clone()).collect();
         if online.is_empty(){continue;}
+        if channel=="pulchra_insights_change" {
+            if let Some((root,scope))=id.split_once(':') {
+                let rows=client.query("SELECT h.device_id,c.id,c.parent_id FROM history_requests h JOIN scopes c ON c.parent_id=h.scope_id WHERE h.scope_id=decode($1,'hex') AND c.id=decode($2,'hex') AND h.device_id=ANY($3)",&[&root,&scope,&online]).await.map_err(|_|())?;
+                let listeners=changes.0.lock().unwrap();
+                for row in rows {if let Some(tx)=listeners.as_ref().and_then(|m|m.get(&row.get::<_,Vec<u8>>(0))){let _=tx.send(Hint::Insights{scope:row.get(1),root:row.get(2)});}}
+            }
+            continue;
+        }
+        if channel=="pulchra_report_change" {
+            let rows=client.query("SELECT DISTINCT d.id,c.id,c.root_id FROM report_cases c JOIN devices d ON d.active AND (d.identity_id=c.reporter OR d.identity_id=c.subject OR EXISTS(SELECT 1 FROM report_readers r WHERE r.case_id=c.id AND r.identity_id=d.identity_id)) WHERE c.id=decode($1,'hex') AND d.id=ANY($2)",&[&id,&online]).await.map_err(|_|())?;
+            let listeners=changes.0.lock().unwrap();
+            for row in rows {if let Some(tx)=listeners.as_ref().and_then(|m|m.get(&row.get::<_,Vec<u8>>(0))){let _=tx.send(Hint::Report{case:row.get(1),root:row.get(2)});}}
+            continue;
+        }
+        if channel=="pulchra_conversation_request" {
+            if let Some(device)=online.iter().find(|d|d.iter().map(|b|format!("{b:02x}")).collect::<String>()==id){
+                if let Some(tx)=changes.0.lock().unwrap().as_ref().and_then(|m|m.get(device)){
+                    let _=tx.send(Hint::Conversations);
+                }
+            }
+            continue;
+        }
         if channel=="pulchra_bot_call" {
             let parts:Vec<_>=id.split(':').collect();
             if parts.len()==3 {
@@ -137,7 +183,18 @@ async fn allowed(config:&Config,headers:&HeaderMap,hint:&Hint)->Result<bool,Erro
     let tx=conn.client.transaction().await.map_err(|_|unavailable())?;
     let actor=auth::authenticate(&tx,config,headers).await?;
     let result=async {
-        let scope=match hint{Hint::AuthorityChanged|Hint::Inbox=>return Ok(()),Hint::CommandWindow(id)=>{
+        let scope=match hint{Hint::Insights{scope,root}=>{
+            if channels::lock(&tx,scope,false).await?!=*root{return Err(crate::conversations::forbidden())}
+            channels::require_device(&tx,root,root,&actor.identity.to_vec(),&actor.device.to_vec(),1|(1<<36)).await?;
+            return channels::require_device(&tx,scope,root,&actor.identity.to_vec(),&actor.device.to_vec(),1|(1<<36)).await
+        },Hint::Report{case,..}=>{
+            return crate::reports::sync_summary(&tx,case,&actor.identity.to_vec(),&actor.device.to_vec()).await?.map(|_|()).ok_or_else(crate::conversations::forbidden)
+        },Hint::Presence(identity)=>{
+            crate::signals::presence_visible(&tx,&actor.identity.to_vec(),identity).await?;
+            crate::social::pair_lock(&tx,&actor.identity.to_vec(),identity,false).await?;
+            if crate::social::blocked(&tx,&actor.identity.to_vec(),identity).await?{return Err(crate::conversations::forbidden())}
+            return Ok(())
+        },Hint::AuthorityChanged|Hint::Inbox|Hint::Conversations=>return Ok(()),Hint::CommandWindow(id)=>{
             let live=tx.query_opt("SELECT 1 FROM prekey_offers WHERE id=$1 AND owner_device=$2 AND command_window IS NOT NULL AND expires_at>$3",
                 &[id,&actor.device.to_vec(),&auth::now()?]).await.map_err(|_|unavailable())?;
             return live.map(|_|()).ok_or_else(crate::conversations::forbidden)
@@ -163,6 +220,15 @@ async fn allowed(config:&Config,headers:&HeaderMap,hint:&Hint)->Result<bool,Erro
 
 pub async fn open(State(config):State<Arc<Config>>,Extension(changes):Extension<Changes>,axum::extract::Query(options):axum::extract::Query<Options>,headers:HeaderMap)
 ->Result<Sse<impl Stream<Item=Result<Event,Infallible>>>,Error>{
+    let mut identities=Vec::new();
+    if let Some(presence)=&options.presence {
+        if presence.len()>64*57{return Err(auth::invalid())}
+        for identity in presence.split(',').filter(|id|!id.is_empty()){
+            let identity=pulchra_server::security::parse_id("pid_",identity).map_err(|_|auth::invalid())?.to_vec();
+            if !identities.contains(&identity){identities.push(identity);}
+        }
+        if identities.len()>64{return Err(auth::invalid())}
+    }
     let mut conn=storage::connect_ready(&config).await.map_err(|_|unavailable())?;
     let tx=conn.client.transaction().await.map_err(|_|unavailable())?;
     let actor=auth::authenticate(&tx,&config,&headers).await?;
@@ -176,6 +242,11 @@ pub async fn open(State(config):State<Arc<Config>>,Extension(changes):Extension<
         if tx.receiver_count()>=4{return Err(unavailable());}
         tx.subscribe()
     };
+    {
+        let mut interests=changes.1.lock().unwrap();
+        for identity in &identities{*interests.entry(identity.clone()).or_default().entry(actor.device.to_vec()).or_default()+=1;}
+    }
+    let interest=PresenceInterest{changes:changes.clone(),device:actor.device.to_vec(),identities};
     let calls=options.bot_calls==Some(true);
     let keys=options.channel_keys==Some(true);
     let windows=options.command_windows==Some(true);
@@ -185,19 +256,23 @@ pub async fn open(State(config):State<Arc<Config>>,Extension(changes):Extension<
             &[&actor.device.to_vec(),&auth::now()?]).await.map_err(|_|unavailable())?;
         pending.extend(rows.into_iter().map(|row|Hint::CommandWindow(row.get(0))));
     }
+    let detailed=options.detailed==Some(true);
     let signals=options.signals==Some(true);
     let inbox=options.inbox==Some(true);
+    let conversations=options.conversations==Some(true);
     let deadline=tokio::time::Instant::now()+Duration::from_secs(3600);
-    let events=stream::unfold((true,pending.into_iter(),receiver,config,headers),move |(ready,mut pending,mut rx,config,headers)|async move{
+    let events=stream::unfold((true,pending.into_iter(),receiver,config,headers,interest),move |(ready,mut pending,mut rx,config,headers,interest)|async move{
         let value=if ready{"ready".to_owned()}else{loop{
             let hint=match pending.next(){Some(hint)=>hint,None=>tokio::time::timeout_at(deadline,rx.recv()).await.ok()?.ok()?};
+            if let Hint::Presence(identity)=&hint{if !interest.identities.contains(identity){continue;}}
             if matches!(&hint,Hint::CommandWindow(_))&&!windows{continue;}
             if matches!(&hint,Hint::BotCall{..})&&!calls{continue;}
             if matches!(&hint,Hint::ChannelKey(_))&&!keys{continue;}
             if matches!(&hint,Hint::Inbox)&&!inbox{continue;}
+            if matches!(&hint,Hint::Conversations)&&!conversations{continue;}
             if matches!(&hint,Hint::Signal{..})&&!signals{continue;}
             if allowed(&config,&headers,&hint).await.ok()?{
-                let (scope,kind)=match hint{Hint::AuthorityChanged=>{
+                let (scope,kind)=match hint{Hint::Insights{root,..}=>{let root=pulchra_server::security::human_id("scope_",&root.as_slice().try_into().ok()?);break if detailed{format!("insights/{root}")}else{root}},Hint::Report{root,..}=>break pulchra_server::security::human_id("scope_",&root.as_slice().try_into().ok()?),Hint::Presence(identity)=>break format!("presence/{}",pulchra_server::security::human_id("pid_",&identity.as_slice().try_into().ok()?)),Hint::Conversations=>break "conversations".to_owned(),Hint::AuthorityChanged=>{
                     // A scope-neutral refresh preserves the live subscription and any
                     // queued hints. Every named hint still passes current authorization.
                     if keys{
@@ -211,7 +286,7 @@ pub async fn open(State(config):State<Arc<Config>>,Extension(changes):Extension<
                 break kind.map_or_else(||id.clone(),|k|format!("signal/{k}/{id}"));
             }
         }};
-        Some((Ok(Event::default().data(value)),(false,pending,rx,config,headers)))
+        Some((Ok(Event::default().data(value)),(false,pending,rx,config,headers,interest)))
     });
     Ok(Sse::new(events).keep_alive(KeepAlive::default()))
 }

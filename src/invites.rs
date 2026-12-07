@@ -218,6 +218,8 @@ pub async fn apply(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>,device:&Vec
                 tx.execute("INSERT INTO operation_receipts SELECT $1,$2,$3,$4,id,committed_sequence,revision+1,key_epoch FROM scopes WHERE id=$5",&[&identity,&device,&operation,&request_digest,scope]).await.map_err(|_|unavailable())?;
             }
             tx.execute("UPDATE join_requests SET status=$4 WHERE identity_id=$1 AND device_id=$2 AND operation_id=$3",&[&identity,&device,&operation,&if approve{"approved"}else{"rejected"}]).await.map_err(|_|unavailable())?;
+            // The applicant may still be a nonmember; invalidate only their account snapshot.
+            tx.query_one("SELECT pg_notify('pulchra_authority_change',encode($1::bytea,'hex'))",&[&identity]).await.map_err(|_|unavailable())?;
         },_=>return Err(invalid()),
     }Ok(())
 }

@@ -152,6 +152,7 @@ pub async fn operation(State(config):State<Arc<Config>>,headers:HeaderMap,reques
   let sequence=c.head+1;tx.execute("INSERT INTO report_grants VALUES($1,$2,$3,$4,$5)",&[&id,&sequence,&record,&ed,&ml]).await.map_err(|_|unavailable())?;
   tx.execute("INSERT INTO report_capsules VALUES($1,$2,$3,$4,$5,$6)",&[&id,&source,&target_identity,&target_device,capsule,&sequence]).await.map_err(|_|unavailable())?;
   tx.execute("UPDATE report_cases SET head=$2 WHERE id=$1",&[&id,&sequence]).await.map_err(|_|unavailable())?;tx.execute("INSERT INTO report_receipts VALUES($1,$2,$3,$4,$5,$6)",&[&identity,&device,&op,&id,&fingerprint,&sequence]).await.map_err(|_|unavailable())?;
+ tx.query_one("SELECT pg_notify('pulchra_report_change',encode($1::bytea,'hex'))",&[&id]).await.map_err(|_|unavailable())?;
   tx.commit().await.map_err(|_|unavailable())?;return Ok((StatusCode::CREATED,Json(json!({"sequence":sequence.to_string(),"revision":sequence.to_string()}))));
  }
  let (body_index,keys_index)=match kind.as_str(){"report.submit"|"punishment.direct"=>{if c.head!=0{return Err(conflict());}if expected_images(p)?!=c.expected_images{return Err(conflict())}(4,3)},"report.resolve"|"report.appeal-resolve"|"report.revoke"=>{fields(p,3)?;(1,2)},"report.appeal" if p.contains_key(&2)=>{fields(p,3)?;counter(&p[&2])?;(0,1)},"report.evidence"|"report.restrict"=>{fields(p,3)?;(0,1)},_=>{fields(p,2)?;(0,1)}};
@@ -192,7 +193,8 @@ pub async fn operation(State(config):State<Arc<Config>>,headers:HeaderMap,reques
  }
  for (who,target,key) in keys{tx.execute("INSERT INTO report_capsules VALUES($1,$2,$3,$4,$5)",&[&id,&sequence,&who,&target,&key]).await.map_err(|_|unavailable())?;}
  tx.execute("UPDATE report_cases SET head=$2 WHERE id=$1",&[&id,&sequence]).await.map_err(|_|unavailable())?;
- tx.execute("INSERT INTO report_receipts VALUES($1,$2,$3,$4,$5,$6)",&[&identity,&device,&op,&id,&fingerprint,&sequence]).await.map_err(|_|unavailable())?;tx.commit().await.map_err(|_|unavailable())?;Ok((StatusCode::CREATED,Json(result)))
+ tx.execute("INSERT INTO report_receipts VALUES($1,$2,$3,$4,$5,$6)",&[&identity,&device,&op,&id,&fingerprint,&sequence]).await.map_err(|_|unavailable())?;
+ tx.query_one("SELECT pg_notify('pulchra_report_change',encode($1::bytea,'hex'))",&[&id]).await.map_err(|_|unavailable())?;tx.commit().await.map_err(|_|unavailable())?;Ok((StatusCode::CREATED,Json(result)))
 }
 async fn sections(tx:&Transaction<'_>,id:&Vec<u8>,c:&Case,actor:&Vec<u8>,device:&Vec<u8>)->Result<Vec<i16>,Error>{
  let warned=tx.query_opt("SELECT sequence FROM report_packets WHERE case_id=$1 AND section=4 LIMIT 1",&[id]).await.map_err(|_|unavailable())?.is_some();

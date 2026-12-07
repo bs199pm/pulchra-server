@@ -68,6 +68,7 @@ pub async fn publish(State(config):State<Arc<Config>>, headers:HeaderMap, Json(i
         tx.execute("DELETE FROM insights_interactions WHERE day<date '1970-01-01'+$1::bigint::integer",&[&first]).await.map_err(|_|unavailable())?;
         tx.execute("DELETE FROM insights_membership WHERE occurred_at<to_timestamp($1::bigint*86400)",&[&first]).await.map_err(|_|unavailable())?;
     }
+    tx.query_one("SELECT pg_notify('pulchra_insights_change',encode($1::bytea,'hex')||':'||encode($2::bytea,'hex'))",&[&root,&scope]).await.map_err(|_|unavailable())?;
     tx.commit().await.map_err(|_|unavailable())?;
     Ok(Json(json!({"revision":revision.to_string()})))
 }
