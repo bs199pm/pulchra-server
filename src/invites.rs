@@ -92,9 +92,12 @@ pub async fn resolve(axum::extract::State(config):axum::extract::State<std::sync
 }
 
 /// Possession check only: does not redeem, consume a use or grant membership.
+#[derive(serde::Deserialize)]
+pub(crate) struct PreviewQuery { #[serde(default)] artwork:bool }
 pub async fn inspect(
  axum::extract::State(config):axum::extract::State<std::sync::Arc<crate::config::Config>>,
  headers:axum::http::HeaderMap,
+ axum::extract::Query(query):axum::extract::Query<PreviewQuery>,
  body:Result<axum::Json<Inspect>,axum::extract::rejection::JsonRejection>,
 )->Result<axum::Json<serde_json::Value>,Error>{
  use pulchra_server::security::{parse_id,human_id};
@@ -109,7 +112,14 @@ pub async fn inspect(
  let automatic=allowed(&tx,&scope,&verifier).await?;
  let row=tx.query_one("SELECT issuer,issuer_device,expires,encrypted_preview FROM invitations WHERE scope_id=$1 AND verifier=$2",&[&scope,&verifier]).await.map_err(|_|unavailable())?;
  let issuer:Vec<u8>=row.get(0);let device:Vec<u8>=row.get(1);
- let response=serde_json::json!({"scopeId":input.scope_id,"inviteId":human_id("invite_",verifier.as_slice().try_into().map_err(|_|unavailable())?),"issuerIdentity":human_id("pid_",issuer.as_slice().try_into().map_err(|_|unavailable())?),"issuerDevice":human_id("pdev_",device.as_slice().try_into().map_err(|_|unavailable())?),"expires":row.get::<_,Option<i64>>(2),"approvalRequired":!automatic,"encryptedPreview":row.get::<_,Option<Vec<u8>>>(3).map(|v|{use base64::Engine;base64::engine::general_purpose::STANDARD.encode(v)})});
+ let mut response=serde_json::json!({"scopeId":input.scope_id,"inviteId":human_id("invite_",verifier.as_slice().try_into().map_err(|_|unavailable())?),"issuerIdentity":human_id("pid_",issuer.as_slice().try_into().map_err(|_|unavailable())?),"issuerDevice":human_id("pdev_",device.as_slice().try_into().map_err(|_|unavailable())?),"expires":row.get::<_,Option<i64>>(2),"approvalRequired":!automatic,"encryptedPreview":row.get::<_,Option<Vec<u8>>>(3).map(|v|{use base64::Engine;base64::engine::general_purpose::STANDARD.encode(v)})});
+ if query.artwork {
+  use base64::{Engine,engine::general_purpose::STANDARD};
+  let images=tx.query_one("SELECT invite_avatar, invite_banner FROM scopes WHERE id=$1",&[&scope]).await.map_err(|_|unavailable())?;
+  for (index,key) in ["avatarDataUrl","bannerDataUrl"].into_iter().enumerate() {
+   if let Some(bytes)=images.get::<_,Option<Vec<u8>>>(index){response[key]=serde_json::json!(format!("data:image/webp;base64,{}",STANDARD.encode(bytes)))}
+  }
+ }
  tx.commit().await.map_err(|_|unavailable())?;
  Ok(axum::Json(response))
 }
@@ -228,7 +238,7 @@ pub async fn redeem(tx:&Transaction<'_>,input:&mut ValidatedAppend,token:&str,p:
     let verifier=fixed(&p[&0])?;let secret=auth::bytes(token,Some(32))?;
     if digest(&[b"pulchra:server-invite:v1\0",&secret]).as_slice()!=verifier{return Err(forbidden());}
     let scope=&input.scope;
-    let row=tx.query_opt("SELECT revision,key_epoch,parent_id,deleted FROM scopes WHERE id=$1 FOR UPDATE",&[scope]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;
+    let row=tx.query_opt("SELECT revision,key_epoch,parent_id,deleted,owner_identity FROM scopes WHERE id=$1 FOR UPDATE",&[scope]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;
     if row.get::<_,bool>(3){return Err(Error(axum::http::StatusCode::GONE,"scope_deleted"));}
     if row.get::<_,Option<Vec<u8>>>(2).is_some(){return Err(invalid());}
     if input.revision!=Some(0)||input.epoch!=0{return Err(invalid());}
@@ -247,6 +257,8 @@ pub async fn redeem(tx:&Transaction<'_>,input:&mut ValidatedAppend,token:&str,p:
     if tx.query_opt("SELECT identity_id FROM memberships WHERE scope_id=$1 AND identity_id=$2",&[scope,&input.identity]).await.map_err(|_|unavailable())?.is_some(){return Err(conflict());}
     if !automatic || p.contains_key(&1){
         tx.execute("INSERT INTO join_requests VALUES($1,$2,$3,$4,$5,$6,$7,$8,'pending')",&[scope,&verifier,&input.identity,&input.device,&input.operation,&input.record,&input.ed,&input.ml]).await.map_err(|_|unavailable())?;
+        let owner:Vec<u8>=row.get(4);
+        crate::notifications::record(tx,&owner,&input.identity,&input.device,&input.operation,"community_join_request").await?;
         return Ok(None);
     }
     tx.execute("INSERT INTO memberships(scope_id,identity_id,role) SELECT id,$2,CASE WHEN owner_identity=$2 THEN 'owner' ELSE 'member' END FROM scopes WHERE id=$1",&[scope,&input.identity]).await.map_err(|_|unavailable())?;
@@ -278,8 +290,8 @@ pub async fn pending(
     crate::channels::require_device(&tx,&scope,&root,&actor.identity.to_vec(),&actor.device.to_vec(),1|(1<<16)).await?;
     let (mask,_)=permissions::effective(&tx,&scope,&actor.identity.to_vec()).await?;
     if mask&(1<<16)==0{return Err(forbidden());}
-    let rows=tx.query("SELECT j.record,j.ed_signature,j.ml_signature,d.certificate,a.root_ed,a.root_ml,i.expires,a.registered_at_unix_ms,j.status FROM join_requests j JOIN devices d ON d.id=j.device_id JOIN accounts a ON a.id=j.identity_id JOIN invitations i ON i.scope_id=j.scope_id AND i.verifier=j.verifier WHERE j.scope_id=$1 AND j.status<>'withdrawn' AND ($4 OR j.status='pending') ORDER BY j.identity_id,j.device_id,j.operation_id OFFSET $2 LIMIT $3",&[&scope,&i64::from(page.after),&i64::from(page.limit),&page.include_decided]).await.map_err(|_|unavailable())?;
-    let count=rows.len();let requests:Vec<_>=rows.into_iter().map(|r|serde_json::json!({"record":STANDARD.encode(r.get::<_,Vec<u8>>(0)),"ed25519":STANDARD.encode(r.get::<_,Vec<u8>>(1)),"mlDsa65":STANDARD.encode(r.get::<_,Vec<u8>>(2)),"certificate":STANDARD.encode(r.get::<_,Vec<u8>>(3)),"rootEd":STANDARD.encode(r.get::<_,Vec<u8>>(4)),"rootMl":STANDARD.encode(r.get::<_,Vec<u8>>(5)),"expires":r.get::<_,Option<i64>>(6),"registeredAtUnixMs":r.get::<_,Option<i64>>(7),"status":r.get::<_,String>(8)})).collect();
+    let rows=tx.query("SELECT j.record,j.ed_signature,j.ml_signature,d.certificate,a.root_ed,a.root_ml,i.expires,a.registered_at_unix_ms,j.status,a.username FROM join_requests j JOIN devices d ON d.id=j.device_id JOIN accounts a ON a.id=j.identity_id JOIN invitations i ON i.scope_id=j.scope_id AND i.verifier=j.verifier WHERE j.scope_id=$1 AND j.status<>'withdrawn' AND ($4 OR j.status='pending') ORDER BY j.identity_id,j.device_id,j.operation_id OFFSET $2 LIMIT $3",&[&scope,&i64::from(page.after),&i64::from(page.limit),&page.include_decided]).await.map_err(|_|unavailable())?;
+    let count=rows.len();let requests:Vec<_>=rows.into_iter().map(|r|serde_json::json!({"record":STANDARD.encode(r.get::<_,Vec<u8>>(0)),"ed25519":STANDARD.encode(r.get::<_,Vec<u8>>(1)),"mlDsa65":STANDARD.encode(r.get::<_,Vec<u8>>(2)),"certificate":STANDARD.encode(r.get::<_,Vec<u8>>(3)),"rootEd":STANDARD.encode(r.get::<_,Vec<u8>>(4)),"rootMl":STANDARD.encode(r.get::<_,Vec<u8>>(5)),"expires":r.get::<_,Option<i64>>(6),"registeredAtUnixMs":r.get::<_,Option<i64>>(7),"status":r.get::<_,String>(8),"username":r.get::<_,String>(9)})).collect();
     tx.commit().await.map_err(|_|unavailable())?;
     Ok(axum::Json(serde_json::json!({"requests":requests,"next":page.after+count as u32,"hasMore":count==page.limit as usize,"rescanOnChange":true,"canReview":mask&(1<<17)!=0})))
 }

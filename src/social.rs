@@ -67,7 +67,7 @@ pub async fn update(State(config):State<Arc<Config>>,headers:HeaderMap,request:R
         tx.execute("UPDATE social_pairs SET revision=$3 WHERE low_id=$1 AND high_id=$2",&[&low,&high,&revision]).await.map_err(|_|unavailable())?;
     }
     tx.execute("INSERT INTO social_events VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",&[&identity,&device,&operation,&hash,&target,kind,&revision,&state,&record,&ed,&ml]).await.map_err(|_|unavailable())?;if kind=="follow.set"&&value&&identity!=target {
-      crate::notifications::social(&tx,&target,&identity,&device,&operation,if state=="pending"{"follow_request"}else{"follow"}).await?;
+      crate::notifications::record(&tx,&target,&identity,&device,&operation,if state=="pending"{"follow_request"}else{"follow"}).await?;
     }
     tx.commit().await.map_err(|_|unavailable())?;Ok((StatusCode::CREATED,Json(result(revision,state))))
 }

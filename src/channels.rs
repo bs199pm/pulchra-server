@@ -255,7 +255,9 @@ pub async fn apply(tx:&Transaction<'_>,scope:&Vec<u8>,root:&Vec<u8>,actor:&Vec<u
 pub(crate) struct Page{after:u32,limit:u32}
 /// A current UI hint, never an authorization token. Mutations still evaluate
 /// current membership, device access and permissions under their own locks.
-pub async fn capabilities(State(config):State<Arc<Config>>,headers:HeaderMap,Path(scope):Path<String>)->Result<Json<Value>,Error>{
+#[derive(Deserialize, Default)]
+pub(crate) struct CapabilityQuery { #[serde(default)] artwork: bool }
+pub async fn capabilities(State(config):State<Arc<Config>>,headers:HeaderMap,Path(scope):Path<String>,Query(query):Query<CapabilityQuery>)->Result<Json<Value>,Error>{
     let id=parse_id("scope_",&scope).map_err(|_|invalid())?.to_vec();
     let mut connection=storage::connect_ready(&config).await.map_err(|_|unavailable())?;
     let tx=connection.client.transaction().await.map_err(|_|unavailable())?;
@@ -266,8 +268,14 @@ pub async fn capabilities(State(config):State<Arc<Config>>,headers:HeaderMap,Pat
     require_device(&tx,&id,&root,&actor.identity.to_vec(),&actor.device.to_vec(),p::VIEW).await?;
     let (permissions,rank)=effective(&tx,&id,&root,&actor.identity.to_vec()).await?;
     let revision=kinds.iter().find(|r|r.get::<_,Vec<u8>>(1)==root).ok_or_else(unavailable)?.get::<_,i64>(2);
+    let mut value=json!({"scopeId":scope,"permissions":permissions,"highestRolePosition":rank,"communityRevision":revision.to_string()});
+    if query.artwork && root==id && permissions&(1<<10)!=0 {
+        let row=tx.query_one("SELECT icon_id IS NOT NULL AND invite_avatar IS NULL, banner_id IS NOT NULL AND invite_banner IS NULL FROM scopes WHERE id=$1",&[&id]).await.map_err(|_|unavailable())?;
+        value["missingAvatar"]=json!(row.get::<_,bool>(0));
+        value["missingBanner"]=json!(row.get::<_,bool>(1));
+    }
     tx.commit().await.map_err(|_|unavailable())?;
-    Ok(Json(json!({"scopeId":scope,"permissions":permissions,"highestRolePosition":rank,"communityRevision":revision.to_string()})))
+    Ok(Json(value))
 }
 pub async fn list(State(config):State<Arc<Config>>,headers:HeaderMap,Path(root):Path<String>,query:Result<Query<Page>,QueryRejection>)->Result<Json<Value>,Error>{
     let Query(page)=query.map_err(|_|invalid())?;if page.after>10000||!(1..=100).contains(&page.limit){return Err(invalid());}

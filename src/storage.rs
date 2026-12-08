@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 use tokio_postgres::{Client, NoTls, Transaction};
 
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_baseline.sql"),include_str!("../migrations/0002_call_started_at.sql"),include_str!("../migrations/0003_conversation_request_events.sql")];
+const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_baseline.sql"),include_str!("../migrations/0002_call_started_at.sql"),include_str!("../migrations/0003_conversation_request_events.sql"),include_str!("../migrations/0004_join_request_notifications.sql"),include_str!("../migrations/0005_invite_artwork.sql")];
 type Result<T> = std::result::Result<T, &'static str>;
 
 pub(crate) struct Connection {

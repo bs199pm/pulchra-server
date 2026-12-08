@@ -175,6 +175,7 @@ async fn run() -> Result<(), &'static str> {
         .route("/v1/scopes/{scope}/invites",get(invites::catalog))
         .route("/v1/invites/resolve",post(invites::resolve))
         .route("/v1/invites/inspect",post(invites::inspect))
+        .route("/v1/invites/artwork",post(community_appearance::publish_artwork))
         .route("/v1/join-requests/withdraw",post(invites::withdraw))
         .route("/v1/join-requests/decision",post(invites::decision))
         .route("/v1/account/notifications",get(notifications::list))

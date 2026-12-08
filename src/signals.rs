@@ -48,6 +48,9 @@ pub async fn list(State(config):State<Arc<Config>>,headers:HeaderMap,Path(scope)
 }
 
 pub(crate) async fn presence_visible(tx:&tokio_postgres::Transaction<'_>,viewer:&Vec<u8>,identity:&Vec<u8>)->Result<(),Error>{
- let visible=viewer==identity||tx.query_one("SELECT EXISTS(SELECT 1 FROM profiles WHERE identity_id=$1 AND kind='profile.publish' AND listed) OR EXISTS(SELECT 1 FROM memberships a JOIN memberships b USING(scope_id) WHERE a.identity_id=$1 AND b.identity_id=$2 AND a.accepted AND b.accepted)",&[identity,viewer]).await.map_err(|_|unavailable())?.get::<_,bool>(0);
+ let visible=viewer==identity||tx.query_one("SELECT EXISTS(SELECT 1 FROM profiles WHERE identity_id=$1 AND kind='profile.publish' AND listed) OR EXISTS(SELECT 1 FROM memberships a JOIN memberships b USING(scope_id) WHERE a.identity_id=$1 AND b.identity_id=$2 AND a.accepted AND b.accepted)
+ OR EXISTS(SELECT 1 FROM join_requests j JOIN scopes s ON s.id=j.scope_id JOIN invitations i ON i.scope_id=j.scope_id AND i.verifier=j.verifier
+ WHERE j.identity_id=$1 AND s.owner_identity=$2 AND NOT s.deleted AND j.status='pending' AND NOT i.revoked AND NOT i.removed
+ AND (i.expires IS NULL OR i.expires>extract(epoch FROM now())))",&[identity,viewer]).await.map_err(|_|unavailable())?.get::<_,bool>(0);
  if visible{Ok(())}else{Err(forbidden())}
 }
