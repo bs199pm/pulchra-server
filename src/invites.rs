@@ -14,6 +14,7 @@ pub(crate) struct Withdraw {operation_id:String}
 pub async fn decision(
  axum::extract::State(config):axum::extract::State<std::sync::Arc<crate::config::Config>>,
  headers:axum::http::HeaderMap,
+ axum::extract::Query(query):axum::extract::Query<PreviewQuery>,
  body:Result<axum::Json<Withdraw>,axum::extract::rejection::JsonRejection>,
 )->Result<axum::Json<serde_json::Value>,Error>{
  use pulchra_server::security::{parse_id,human_id};
@@ -24,8 +25,10 @@ pub async fn decision(
  let actor=auth::authenticate(&tx,&config,&headers).await?;
  let row=tx.query_opt("SELECT scope_id,status FROM join_requests WHERE identity_id=$1 AND device_id=$2 AND operation_id=$3",&[&actor.identity.to_vec(),&actor.device.to_vec(),&operation]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;
  let scope:Vec<u8>=row.get(0);let status:String=row.get(1);
+ let mut response=serde_json::json!({"scopeId":human_id("scope_",scope.as_slice().try_into().map_err(|_|unavailable())?),"operationId":input.operation_id,"status":status});
+ if query.artwork && status=="pending" {response["artwork"]=serde_json::Value::Object(invite_artwork(&tx,&scope).await?);}
  tx.commit().await.map_err(|_|unavailable())?;
- Ok(axum::Json(serde_json::json!({"scopeId":human_id("scope_",scope.as_slice().try_into().map_err(|_|unavailable())?),"operationId":input.operation_id,"status":status})))
+ Ok(axum::Json(response))
 }
 /// Cancels only this authenticated device's existing pending request. Approval
 /// and withdrawal lock the same community row before changing request status.
@@ -114,14 +117,22 @@ pub async fn inspect(
  let issuer:Vec<u8>=row.get(0);let device:Vec<u8>=row.get(1);
  let mut response=serde_json::json!({"scopeId":input.scope_id,"inviteId":human_id("invite_",verifier.as_slice().try_into().map_err(|_|unavailable())?),"issuerIdentity":human_id("pid_",issuer.as_slice().try_into().map_err(|_|unavailable())?),"issuerDevice":human_id("pdev_",device.as_slice().try_into().map_err(|_|unavailable())?),"expires":row.get::<_,Option<i64>>(2),"approvalRequired":!automatic,"encryptedPreview":row.get::<_,Option<Vec<u8>>>(3).map(|v|{use base64::Engine;base64::engine::general_purpose::STANDARD.encode(v)})});
  if query.artwork {
-  use base64::{Engine,engine::general_purpose::STANDARD};
-  let images=tx.query_one("SELECT invite_avatar, invite_banner FROM scopes WHERE id=$1",&[&scope]).await.map_err(|_|unavailable())?;
-  for (index,key) in ["avatarDataUrl","bannerDataUrl"].into_iter().enumerate() {
-   if let Some(bytes)=images.get::<_,Option<Vec<u8>>>(index){response[key]=serde_json::json!(format!("data:image/webp;base64,{}",STANDARD.encode(bytes)))}
-  }
+  response.as_object_mut().ok_or_else(unavailable)?.extend(invite_artwork(&tx,&scope).await?);
  }
  tx.commit().await.map_err(|_|unavailable())?;
  Ok(axum::Json(response))
+}
+async fn invite_artwork(tx:&Transaction<'_>,scope:&[u8])->Result<serde_json::Map<String,serde_json::Value>,Error>{
+ use base64::{Engine,engine::general_purpose::STANDARD};
+ let mut artwork=serde_json::Map::new();
+ if let Some(row)=tx.query_opt("SELECT invite_avatar, invite_banner FROM scopes WHERE id=$1 AND NOT deleted",&[&scope]).await.map_err(|_|unavailable())?{
+  for (index,key) in ["avatarDataUrl","bannerDataUrl"].into_iter().enumerate(){
+   if let Some(bytes)=row.get::<_,Option<Vec<u8>>>(index){
+    artwork.insert(key.into(),serde_json::Value::String(format!("data:image/webp;base64,{}",STANDARD.encode(bytes))));
+   }
+  }
+ }
+ Ok(artwork)
 }
 fn boolean(v:&V)->Result<bool,Error>{if let V::Bool(b)=v{Ok(*b)}else{Err(invalid())}}
 fn optional(v:&V)->Result<Option<i64>,Error>{if *v==V::Null{Ok(None)}else{let n=counter(v)?;if n==0||n>MAX{return Err(invalid());}Ok(Some(n))}}
