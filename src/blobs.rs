@@ -137,7 +137,25 @@ pub async fn download(State(config):State<Arc<Config>>,headers:HeaderMap,Path((i
     let mut connection=storage::connect_ready(&config).await.map_err(|_|unavailable())?;let tx=connection.client.transaction().await.map_err(|_|unavailable())?;
     let actor=auth::authenticate(&tx,&config,&headers).await?;
     let scope:Vec<u8>=tx.query_opt("SELECT scope_id FROM blobs WHERE id=$1",&[&id]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?.get(0);
-    let root=channels::lock(&tx,&scope,false).await?;channels::require_device(&tx,&scope,&root,&actor.identity.to_vec(),&actor.device.to_vec(),1).await?;
+    let root=channels::lock(&tx,&scope,false).await?;
+    if let Err(error)=channels::require_device(&tx,&scope,&root,&actor.identity.to_vec(),&actor.device.to_vec(),1).await{
+        if error.0!=StatusCode::FORBIDDEN{return Err(error)}
+        // Only the exact image currently selected by the owner of this profile
+        // is readable outside the chat. Other files retain scope authorization.
+        let row=tx.query_opt("SELECT p.record,p.identity_id FROM scopes s JOIN profiles p ON p.identity_id=s.owner_identity
+            JOIN accounts a ON a.id=p.identity_id AND a.active
+            JOIN devices d ON d.identity_id=p.identity_id JOIN blobs b ON b.owner_device=d.id AND b.scope_id=s.id
+            WHERE s.id=$1 AND s.kind='profile' AND b.id=$2 AND p.listed AND p.kind='profile.publish' FOR SHARE OF p",
+            &[&scope,&id]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;
+        let owner:Vec<u8>=row.get(1);
+        if crate::social::blocked(&tx,&actor.identity.to_vec(),&owner).await?{return Err(forbidden())}
+        let V::Array(record)=pulchra_server::wire::decode(&row.get::<_,Vec<u8>>(0),pulchra_server::wire::DecodeLimits::bounded(32768)).map_err(|_|invalid())? else{return Err(forbidden())};
+        let Some(V::Map(fields))=record.get(9) else{return Err(forbidden())};
+        let Some(V::Text(appearance))=fields.get(&4) else{return Err(forbidden())};
+        let appearance:Value=serde_json::from_str(appearance).map_err(|_|invalid())?;
+        let file=pulchra_server::security::human_id("blob_",id.as_slice().try_into().map_err(|_|invalid())?);
+        if ![("profilePicture","imageMediaID"),("profileTheme","pageBackgroundMediaID")].iter().any(|&(section,field)|appearance[section]["publicImage"].is_object()&&appearance[section][field]==file){return Err(forbidden())}
+    }
     if tx.query_opt("SELECT 1 FROM hidden_content_files WHERE blob_id=$1 LIMIT 1",&[&id]).await.map_err(|_|unavailable())?.is_some(){return Err(forbidden())}
     let row=tx.query_one("SELECT length,state FROM blobs WHERE id=$1 FOR SHARE",&[&id]).await.map_err(|_|unavailable())?;
     if row.get::<_,String>(1)!="committed"{return Err(Error(StatusCode::CONFLICT,"blob_unavailable"));}

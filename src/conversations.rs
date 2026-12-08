@@ -285,6 +285,16 @@ pub(crate) async fn key_package(State(config):State<Arc<Config>>,headers:HeaderM
     let actor=auth::authenticate(&tx,&config,&headers).await?;
     let root=crate::channels::lock(&tx,&scope,false).await?;
     crate::channels::require_device(&tx,&scope,&root,&actor.identity.to_vec(),&actor.device.to_vec(),1).await?;
+    // Creation records recipients already holding the parent key. A device admitted
+    // later can open the same signed package once it holds that wrapping epoch.
+    if scope!=root {
+        tx.execute("INSERT INTO recipient_packages(scope_id,device_id,sequence,key_epoch)
+            SELECT child.id,parent.device_id,1,1 FROM scopes child
+            JOIN recipient_packages parent ON parent.scope_id=child.parent_id
+            WHERE child.id=$1 AND parent.device_id=$2 AND child.key_epoch=1 AND NOT child.private
+              AND substring(child.community_channel_key FROM 1 FOR 8)=int8send(parent.key_epoch)
+            ON CONFLICT DO NOTHING",&[&scope,&actor.device.to_vec()]).await.map_err(|_|unavailable())?;
+    }
     let row=tx.query_opt("SELECT e.record,e.ed_signature,e.ml_signature,e.sequence,p.key_epoch,CASE WHEN e.sequence=1 THEN s.community_channel_key END FROM scopes s JOIN recipient_packages p ON p.scope_id=s.id AND p.key_epoch=s.key_epoch JOIN events e ON e.scope_id=p.scope_id AND e.sequence=p.sequence WHERE s.id=$1 AND p.device_id=$2",&[&scope,&actor.device.to_vec()]).await.map_err(|_|unavailable())?;
     let Some(row)=row else{
         let mut pending=json!({"status":"pending_client_grant"});

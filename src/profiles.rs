@@ -16,7 +16,7 @@ pub async fn update(State(config):State<Arc<Config>>,headers:HeaderMap,request:R
     if v.len()!=10||v[0]!=V::Text("pulchra:server-profile:v1".into())||v[1]!=V::Unsigned(1)||v[2]!=V::Bytes(auth::network(&config).to_vec())||v[3]!=V::Text(config.public_origin.clone()){return Err(invalid());}
     let op=fixed(&v[4])?;let identity=fixed(&v[5])?;let device=fixed(&v[6])?;let V::Text(kind)=&v[7] else{return Err(invalid());};let expected=counter(&v[8])?;let V::Map(p)=&v[9] else{return Err(invalid());};
     let (listed,username,name,bio)=match kind.as_str(){
-        "profile.publish"=>{fields(p,if p.contains_key(&4){5}else{4})?;if let Some(v)=p.get(&4){let encoded=text(v,8192)?;let value:Value=serde_json::from_str(&encoded).map_err(|_|invalid())?;let object=value.as_object().ok_or_else(invalid)?;if object.keys().any(|key|!matches!(key.as_str(),"profilePicture"|"displayNameStyle"|"profileTheme"|"typingIndicator")){return Err(invalid())}}let V::Bool(listed)=p[&0] else{return Err(invalid());};let username=text(&p[&1],32)?;if username.len()<3||!username.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'_'){return Err(invalid());}let name=text(&p[&2],128)?;if name.trim().is_empty(){return Err(invalid());}let bio=text(&p[&3],2048)?;(listed,username,name,bio)},
+        "profile.publish"=>{fields(p,if p.contains_key(&4){5}else{4})?;if let Some(v)=p.get(&4){let encoded=text(v,24576)?;let mut value:Value=serde_json::from_str(&encoded).map_err(|_|invalid())?;for section in ["profilePicture","profileTheme"]{if let Some(part)=value.get_mut(section).and_then(Value::as_object_mut){part.remove("publicImage");}}if serde_json::to_vec(&value).map_err(|_|invalid())?.len()>8192{return Err(invalid())}let object=value.as_object().ok_or_else(invalid)?;if object.keys().any(|key|!matches!(key.as_str(),"profilePicture"|"displayNameStyle"|"profileTheme"|"typingIndicator")){return Err(invalid())}}let V::Bool(listed)=p[&0] else{return Err(invalid());};let username=text(&p[&1],32)?;if username.len()<3||!username.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'_'){return Err(invalid());}let name=text(&p[&2],128)?;if name.trim().is_empty(){return Err(invalid());}let bio=text(&p[&3],2048)?;(listed,username,name,bio)},
         "profile.private"=>{fields(p,1)?;if !matches!(&p[&0],V::Bytes(b) if (16..=65536).contains(&b.len())){return Err(invalid());}(false,String::new(),String::new(),String::new())},
         _=>return Err(invalid()),
     };
@@ -26,6 +26,20 @@ pub async fn update(State(config):State<Arc<Config>>,headers:HeaderMap,request:R
     let response=|revision:i64|json!({"revision":revision.to_string(),"kind":kind});
     if let Some(prior)=tx.query_opt("SELECT request_digest,revision FROM profile_receipts WHERE identity_id=$1 AND device_id=$2 AND operation_id=$3",&[&identity,&device,&op]).await.map_err(|_|unavailable())?{if prior.get::<_,Vec<u8>>(0)!=hash{return Err(conflict());}let result=response(prior.get(1));tx.commit().await.map_err(|_|unavailable())?;return Ok((StatusCode::CREATED,Json(result)));}
     let revision=tx.query_opt("SELECT revision FROM profiles WHERE identity_id=$1 AND kind=$2 FOR UPDATE",&[&identity,kind]).await.map_err(|_|unavailable())?.map(|r|r.get::<_,i64>(0)).unwrap_or(0);if expected!=revision{return Err(conflict());}let next=revision.checked_add(1).ok_or_else(conflict)?;
+    if kind=="profile.publish"{if let Some(V::Text(encoded))=p.get(&4){
+        let appearance:Value=serde_json::from_str(encoded).map_err(|_|invalid())?;
+        for (section,field) in [("profilePicture","imageMediaID"),("profileTheme","pageBackgroundMediaID")]{
+            let image=&appearance[section];
+            if let Some(descriptor)=image.get("publicImage"){
+                if !listed||!descriptor.is_object(){return Err(invalid())}
+                let file=parse_id("blob_",image[field].as_str().ok_or_else(invalid)?).map_err(|_|invalid())?.to_vec();
+                let scope=parse_id("scope_",descriptor["scopeId"].as_str().ok_or_else(invalid)?).map_err(|_|invalid())?.to_vec();
+                tx.query_opt("SELECT 1 FROM blobs b JOIN scopes s ON s.id=b.scope_id JOIN devices d ON d.id=b.owner_device
+                    WHERE b.id=$1 AND s.id=$2 AND s.owner_identity=$3 AND d.identity_id=$3 AND s.kind='profile'
+                    AND NOT s.deleted AND b.state='committed'",&[&file,&scope,&identity]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;
+            }
+        }
+    }}
     if listed {
         auth::lock_username(&tx,&username).await?;
         if tx.query_opt("SELECT 1 FROM accounts WHERE username=$1 AND id<>$2",&[&username,&identity]).await.map_err(|_|unavailable())?.is_some(){return Err(conflict());}
