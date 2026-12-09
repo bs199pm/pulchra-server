@@ -31,3 +31,5 @@ __pycache__/
 /tools/health_probe.py
 /tools/qualify_release.py
 /tools/resource_probe.py
+/AGENTS.md
+/agents.md
