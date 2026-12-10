@@ -9,12 +9,9 @@ use tokio_postgres::Transaction;
 // A later authorization or validation failure rolls back the counter as well.
 pub async fn record(tx:&Transaction<'_>, scope:&Vec<u8>, root:&Vec<u8>, actor:&Vec<u8>,
                     kind:&str, payload:&BTreeMap<u64,V>, anonymous:bool)->Result<(),Error>{
-    let row=tx.query_one("SELECT s.kind, s.followers_only, COALESCE(p.posts_permission,0)::smallint
-        FROM scopes s LEFT JOIN social_policies p ON p.identity_id=s.owner_identity WHERE s.id=$1",
+    let row=tx.query_one("SELECT kind, anonymous_only FROM scopes WHERE id=$1",
         &[scope]).await.map_err(|_|unavailable())?;
     let family:String=row.get(0);
-    if !matches!(family.as_str(),"community"|"direct"|"group"|"profile"|"post"){return Ok(())}
-    let mut public=!anonymous && (family=="profile" || (family=="post" && !row.get::<_,bool>(1) && row.get::<_,i16>(2)==0));
     let category=match kind {
         "message.append" if family=="post"=>"posts",
         "message.append"|"message.reply"=>"messages",
@@ -24,8 +21,6 @@ pub async fn record(tx:&Transaction<'_>, scope:&Vec<u8>, root:&Vec<u8>, actor:&V
             let tag=fixed(&payload[&1])?;
             if tx.query_opt("SELECT 1 FROM reactions WHERE scope_id=$1 AND object_id=$2 AND actor=$3 AND tag=$4 AND active",
                 &[scope,&object,actor,&tag]).await.map_err(|_|unavailable())?.is_some(){return Ok(())}
-            if public && tx.query_opt("SELECT 1 FROM anonymous_identities WHERE scope_id=$1 AND object_id=$2",
-                &[scope,&object]).await.map_err(|_|unavailable())?.is_some(){public=false;}
             "reactions"
         },
         "emoji.put"=>{
@@ -48,9 +43,11 @@ pub async fn record(tx:&Transaction<'_>, scope:&Vec<u8>, root:&Vec<u8>, actor:&V
                 reactions=insights_interactions.reactions+EXCLUDED.reactions",
             &[scope,&person,&i64::from(category=="messages"),&i64::from(category=="reactions"),root,actor]).await.map_err(|_|unavailable())?;
     }
-    tx.execute("INSERT INTO profile_contributions VALUES ($1,$2,$3,$4,1)
-        ON CONFLICT(identity_id,community_id,public,category) DO UPDATE SET amount=profile_contributions.amount+1",
-        &[actor,&group,&public,&category]).await.map_err(|_|unavailable())?;
+    if !row.get::<_,bool>(1) {
+        tx.execute("INSERT INTO profile_contributions(identity_id,community_id,category,amount) VALUES ($1,$2,$3,1)
+            ON CONFLICT(identity_id,community_id,category) DO UPDATE SET amount=profile_contributions.amount+1",
+            &[actor,&group,&category]).await.map_err(|_|unavailable())?;
+    }
     Ok(())
 }
 
@@ -70,7 +67,7 @@ pub async fn read(State(config):State<Arc<Config>>,headers:HeaderMap,Path(id):Pa
         c.category, sum(c.amount)::bigint FROM profile_contributions c
         LEFT JOIN memberships m ON m.scope_id=c.community_id AND m.identity_id=c.identity_id
         LEFT JOIN scopes s ON s.id=c.community_id
-        WHERE c.identity_id=$1 AND ($2 OR c.public) GROUP BY bucket,c.category ORDER BY bucket,c.category",
+        WHERE c.identity_id=$1 GROUP BY bucket,c.category ORDER BY bucket,c.category",
         &[&identity,&own]).await.map_err(|_|unavailable())?;
     let mut groups=BTreeMap::new();
     for row in rows{
