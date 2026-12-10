@@ -97,8 +97,38 @@ pub async fn read(State(config):State<Arc<Config>>,headers:HeaderMap,Path(scope)
  channels::require_device(&tx,&scope_id,&root,&actor.identity.to_vec(),&actor.device.to_vec(),permissions::VIEW).await?;
  let revision:i64=tx.query_one("SELECT revision FROM scopes WHERE id=$1",&[&scope_id]).await.map_err(|_|unavailable())?.get(0);
  let (bits,_)=permissions::effective(&tx,&root,&actor.identity.to_vec()).await?;
- let rows=tx.query("SELECT id,sequence FROM channel_groups WHERE scope_id=$1 AND NOT deleted AND id>$2 ORDER BY id LIMIT 129",&[&scope_id,&after]).await.map_err(|_|unavailable())?;
- let items:Vec<Value>=rows.iter().take(128).map(|r|json!({"id":text(&r.get::<_,Vec<u8>>(0)),"sequence":r.get::<_,i64>(1).to_string()})).collect();
- let next=if rows.len()>128{items.last().and_then(|r|r["id"].as_str()).map(str::to_owned)}else{None};
+ let identity=actor.identity.to_vec();
+ let device=actor.device.to_vec();
+ // For View alone the highest matching stage wins (member, roles, Everyone).
+ // Within a stage, an allow wins over a deny, as in channels::effective.
+ let rows=tx.query("SELECT g.id,g.sequence,COALESCE((
+     SELECT bool_or((o.allow_bits & 1) <> 0) FROM category_overwrites o
+     WHERE o.scope_id=g.scope_id AND o.group_id=g.id AND ((o.allow_bits | o.deny_bits) & 1) <> 0
+       AND (o.subject_kind=0 OR (o.subject_kind=2 AND o.subject_id=$3) OR
+         (o.subject_kind=1 AND EXISTS(SELECT 1 FROM role_assignments a WHERE a.scope_id=g.scope_id
+           AND a.identity_id=$3 AND a.role_id=o.subject_id)))
+     GROUP BY o.subject_kind ORDER BY o.subject_kind DESC LIMIT 1),TRUE)
+   FROM channel_groups g WHERE g.scope_id=$1 AND NOT g.deleted AND g.id>$2 ORDER BY g.id",
+   &[&scope_id,&after,&identity]).await.map_err(|_|unavailable())?;
+ let mut items=Vec::new();
+ let mut next=None;
+ for row in rows{
+  let group:Vec<u8>=row.get(0);
+  if bits&permissions::ADMIN==0 && !row.get::<_,bool>(2){
+   // An independent channel can remain visible inside an otherwise hidden category.
+   let children=tx.query("SELECT id FROM scopes WHERE parent_id=$1 AND channel_group_id=$2 AND kind='community' AND NOT deleted AND NOT category_synced",&[&scope_id,&group]).await.map_err(|_|unavailable())?;
+   let mut visible=false;
+   for child in children{
+    match channels::require_device(&tx,&child.get(0),&root,&identity,&device,permissions::VIEW).await{
+     Ok(())=>{visible=true;break},
+     Err(Error(axum::http::StatusCode::FORBIDDEN,_))=>{},
+     Err(error)=>return Err(error),
+    }
+   }
+   if !visible{continue}
+  }
+  if items.len()==128{next=items.last().and_then(|item:&Value|item["id"].as_str()).map(str::to_owned);break}
+  items.push(json!({"id":text(&group),"sequence":row.get::<_,i64>(1).to_string()}));
+ }
  tx.commit().await.map_err(|_|unavailable())?;Ok(Json(json!({"scopeId":scope,"communityRevision":revision.to_string(),"canManage":bits&MANAGE!=0,"items":items,"next":next})))
 }
