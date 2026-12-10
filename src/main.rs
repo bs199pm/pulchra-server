@@ -86,7 +86,18 @@ async fn run() -> Result<(), &'static str> {
     let address = listener.local_addr().map_err(|_| "listen address unavailable")?;
     let changes=change_stream::start(config.clone());
     let media=media_transport::Service::start(config.media.as_ref()).await?;
+    // Each address forwarding to this running server can answer the same fresh challenge.
+    let mut route_secret = [0u8; 32];
+    getrandom::fill(&mut route_secret).map_err(|_| "route verification unavailable")?;
     let app = Router::new()
+        .route("/v1/route-proof/{nonce}", get(move |axum::extract::Path(nonce): axum::extract::Path<String>| async move {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            if nonce.len() != 64 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let proof = pulchra_server::security::digest(&[b"pulchra:route:v1", nonce.as_bytes(), &route_secret]);
+            Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], STANDARD.encode(proof)))
+        }))
         .route("/health/live", get(|| async { Json(json!({"status": "live"})) }))
         .route("/health/ready", get(readiness))
         .route("/v1/capabilities", get(capabilities))
