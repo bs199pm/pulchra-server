@@ -59,6 +59,7 @@ async fn validate_roster(tx: &Transaction<'_>, call: &Vec<u8>, scope: &Vec<u8>, 
         }
     }
     if changed {
+        if matches!(k,Kind::Call|Kind::Music) {refresh_history_end(tx,call,k).await?;}
         bump(tx,call).await?;
         tx.execute("UPDATE media_calls SET closed=NOT EXISTS(SELECT 1 FROM media_call_devices WHERE call_id=$1) AND NOT EXISTS(SELECT 1 FROM music_streams s JOIN media_calls m ON m.id=s.call_id JOIN media_call_devices d ON d.call_id=s.call_id AND d.device_id=s.source_device WHERE s.voice_call=$1 AND NOT m.closed AND d.expires_at>$2) WHERE id=$1", &[call,&now]).await.map_err(|_| unavailable())?;
     }
@@ -80,6 +81,48 @@ async fn active_voice_call(tx:&Transaction<'_>,scope:&Vec<u8>,root:&Vec<u8>,now:
         }
     }
     Ok(None)
+}
+
+async fn refresh_history_end(tx:&Transaction<'_>,call:&Vec<u8>,kind:Kind)->Result<(),Error>{
+    let voice=if kind==Kind::Music {
+        tx.query_one("SELECT voice_call FROM music_streams WHERE call_id=$1",&[call]).await.map_err(|_|unavailable())?.get(0)
+    } else {call.clone()};
+    tx.execute("UPDATE channel_voice_history SET ends_ms=GREATEST(started_ms,COALESCE(
+        (SELECT max(expires_at)*1000 FROM (
+            SELECT expires_at FROM media_call_devices WHERE call_id=$1
+            UNION ALL SELECT d.expires_at FROM music_streams s JOIN media_calls m ON m.id=s.call_id
+            JOIN media_call_devices d ON d.call_id=s.call_id AND d.device_id=s.source_device
+            WHERE s.voice_call=$1 AND NOT m.closed AND d.expires_at>extract(epoch FROM clock_timestamp())
+        ) leases), LEAST(ends_ms,(extract(epoch FROM clock_timestamp())*1000)::bigint))) WHERE call_id=$1",
+        &[&voice]).await.map_err(|_|unavailable())?;
+    Ok(())
+}
+
+pub async fn history(State(config):State<Arc<Config>>,headers:HeaderMap,Path((scope,before)):Path<(String,i64)>)->Result<Json<Value>,Error>{
+    if before<0{return Err(invalid());}
+    let scope=parse_id("scope_",&scope).map_err(|_|invalid())?.to_vec();
+    let mut conn=storage::connect_ready(&config).await.map_err(|_|unavailable())?;
+    let tx=conn.client.transaction().await.map_err(|_|unavailable())?;
+    let actor=auth::authenticate(&tx,&config,&headers).await?;
+    if !actor.scopes.contains(&1){return Err(forbidden());}
+    let root=channels::lock(&tx,&scope,false).await?;
+    channels::require_device(&tx,&scope,&root,&actor.identity.to_vec(),&actor.device.to_vec(),1|(1<<45)).await?;
+    let rows=tx.query("SELECT h.ordinal,h.call_id,h.starter,h.started_ms,
+        CASE WHEN h.ends_ms <= (extract(epoch FROM clock_timestamp())*1000)::bigint THEN h.ends_ms END
+        FROM channel_voice_history h JOIN scopes s ON s.id=h.scope_id
+        JOIN memberships m ON m.scope_id=$2 AND m.identity_id=$3 AND m.accepted
+        WHERE h.scope_id=$1 AND ($4::bigint=0 OR h.ordinal<$4)
+        AND h.started_ms >= COALESCE((extract(epoch FROM m.joined_at)*1000)::bigint,0)
+        AND (s.retention_days IS NULL OR h.started_ms >= (extract(epoch FROM clock_timestamp())*1000)::bigint-s.retention_days::bigint*86400000)
+        ORDER BY h.ordinal DESC LIMIT 51",&[&scope,&root,&actor.identity.to_vec(),&before]).await.map_err(|_|unavailable())?;
+    let mut calls=Vec::new();
+    for row in rows.iter().take(50){
+        calls.push(json!({"id":named("call_",&row.get::<_,Vec<u8>>(1))?,"starter":named("pid_",&row.get::<_,Vec<u8>>(2))?,
+            "startedMs":row.get::<_,i64>(3),"endedMs":row.get::<_,Option<i64>>(4)}));
+    }
+    let next=(rows.len()>50).then(||rows[49].get::<_,i64>(0).to_string());
+    tx.commit().await.map_err(|_|unavailable())?;
+    Ok(Json(json!({"calls":calls,"next":next})))
 }
 
 pub async fn active(State(config):State<Arc<Config>>,headers:HeaderMap,Path(scope):Path<String>)->Result<Json<Value>,Error>{
@@ -129,6 +172,7 @@ pub async fn operate(State(config):State<Arc<Config>>,headers:HeaderMap,request:
         let count:i64=tx.query_one("SELECT count(*) FROM media_calls WHERE scope_id=$1", &[&scope]).await.map_err(|_|unavailable())?.get(0);
         if count>=MAX_CALLS_PER_SCOPE as i64 { return Err(limited()); }
         if k==Kind::Call && root!=scope && active_voice_call(&tx,&scope,&root,now).await?.is_some(){return Err(conflict())}
+        if k==Kind::Call && tx.query_opt("SELECT 1 FROM channel_voice_history WHERE call_id=$1",&[&call]).await.map_err(|_|unavailable())?.is_some(){return Err(conflict());}
         let name=match k {Kind::Call=>"call",Kind::Activity=>"activity",Kind::Music=>"music"};
         // Concurrent same-ID creates in different scopes cannot overwrite a call.
         if tx.execute("INSERT INTO media_calls(id,scope_id,kind,generation,closed,retain_until) VALUES($1,$2,$3,1,false,$4) ON CONFLICT DO NOTHING", &[&call,&scope,&name,&(expires+2)]).await.map_err(|_|unavailable())?!=1 {return Err(conflict());}
@@ -179,6 +223,11 @@ pub async fn operate(State(config):State<Arc<Config>>,headers:HeaderMap,request:
             let count:i64=tx.query_one("SELECT count(*) FROM media_call_devices WHERE call_id=$1", &[&call]).await.map_err(|_|unavailable())?.get(0);
             if count>=MAX_PARTICIPANTS as i64 {return Err(limited());}
             tx.execute("INSERT INTO media_call_devices VALUES($1,$2,$3,$4,$5,$6,$7)", &[&call,&device,&identity,&expires,&record,&ed,&ml]).await.map_err(|_|unavailable())?;
+            if count==0 && k==Kind::Call && scope!=root {
+                tx.execute("INSERT INTO channel_voice_history(scope_id,call_id,starter,started_ms,ends_ms)
+                    VALUES ($1,$2,$3,(extract(epoch FROM clock_timestamp())*1000)::bigint,$4)
+                    ON CONFLICT (call_id) DO NOTHING", &[&scope,&call,&identity,&(expires*1000)]).await.map_err(|_|unavailable())?;
+            }
             if existed {next=bump(&tx,&call).await?;}
         },
         Action::Renew => {
@@ -208,6 +257,7 @@ pub async fn operate(State(config):State<Arc<Config>>,headers:HeaderMap,request:
     if k==Kind::Music && matches!(c.action,Action::Create(_)|Action::Join|Action::Renew){
         tx.execute("UPDATE media_calls SET retain_until=GREATEST(retain_until,$2) WHERE id=(SELECT voice_call FROM music_streams WHERE call_id=$1)",&[&call,&(expires+2)]).await.map_err(|_|unavailable())?;
     }
+    if scope!=root && matches!(k,Kind::Call|Kind::Music) {refresh_history_end(&tx,&call,k).await?;}
     tx.execute("INSERT INTO media_call_receipts VALUES($1,$2,$3,$4,$5,$6)", &[&call,&operation,&hash,&next,&expires,&(expires+2)]).await.map_err(|_|unavailable())?;
     let answer=receipt(&call,next,expires)?;tx.commit().await.map_err(|_|unavailable())?;
     Ok((StatusCode::CREATED,Json(answer)))

@@ -139,6 +139,7 @@ async fn run() -> Result<(), &'static str> {
         .route("/v1/sync",get(sync::heads))
         .route("/v1/signals/session",get(signals::session))
         .route("/v1/scopes/{scope}/active-call",get(media_calls::active))
+        .route("/v1/scopes/{scope}/voice-history/{before}",get(media_calls::history))
         .route("/v1/calls",post(media_calls::operate).layer(DefaultBodyLimit::max(32768)))
         .route("/v1/calls/{call}",get(media_calls::read))
         .route("/v1/calls/{call}/keys",post(media_calls::keys::publish).layer(DefaultBodyLimit::max(524288)))
