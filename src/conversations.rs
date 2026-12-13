@@ -245,6 +245,9 @@ pub(crate) async fn apply_operation(config:&Config,headers:&HeaderMap,request:En
         if kind.starts_with("role."){crate::permissions::apply(&tx,&scope,&identity,kind,payload).await?;}
         if kind=="post.audience"{let V::Bool(followers)=payload[&0] else{return Err(invalid());};tx.execute("UPDATE scopes SET followers_only=$2 WHERE id=$1",&[&scope,&followers]).await.map_err(|_|unavailable())?;}
         if kind=="profile-chat.policy"{let permission=counter(&payload[&0])? as i16;tx.execute("UPDATE scopes SET chat_permission=$2 WHERE id=$1",&[&scope,&permission]).await.map_err(|_|unavailable())?;}
+        if matches!(kind.as_str(),"dm.accept"|"dm.ignore"){
+            tx.query_one("SELECT pg_notify('pulchra_inbox_change',encode($1::bytea,'hex'))",&[&identity]).await.map_err(|_|unavailable())?;
+        }
         if kind=="dm.accept"{tx.execute("UPDATE memberships SET accepted=true,ignored_at=NULL WHERE scope_id=$1 AND identity_id=$2",&[&scope,&identity]).await.map_err(|_|unavailable())?;}
         if kind=="dm.ignore"{tx.execute("UPDATE memberships SET ignored_at=$3 WHERE scope_id=$1 AND identity_id=$2",&[&scope,&identity,&(receipt.sequence-1)]).await.map_err(|_|unavailable())?;}
         if kind=="member.admit"||kind=="bot.admit"||kind=="dm.invite" {
@@ -252,7 +255,7 @@ pub(crate) async fn apply_operation(config:&Config,headers:&HeaderMap,request:En
             if kind=="dm.invite"{crate::direct::invite(&tx,&scope,&identity,&recipient_identity).await?;}
             let inserted=tx.execute("INSERT INTO memberships(scope_id,identity_id,role) SELECT id,$2,CASE WHEN owner_identity=$2 THEN 'owner' ELSE 'member' END FROM scopes WHERE id=$1 ON CONFLICT DO NOTHING",&[&scope,&recipient_identity]).await.map_err(|_|unavailable())?;
             if inserted!=1 { return Err(conflict()); }
-            if kind=="dm.invite"{tx.execute("UPDATE memberships SET accepted=false WHERE scope_id=$1 AND identity_id=$2",&[&scope,&recipient_identity]).await.map_err(|_|unavailable())?;}
+            if kind=="dm.invite"{crate::notifications::record(&tx,&recipient_identity,&identity,&input.device,&operation,"dm_request").await?;tx.execute("UPDATE memberships SET accepted=false WHERE scope_id=$1 AND identity_id=$2",&[&scope,&recipient_identity]).await.map_err(|_|unavailable())?;}
             if kind=="bot.admit"{tx.execute("INSERT INTO bot_identities VALUES($1,$2) ON CONFLICT DO NOTHING",&[&scope,&recipient_identity]).await.map_err(|_|unavailable())?;}
             crate::history::queue_identity(&tx,&recipient_identity).await?;
         }

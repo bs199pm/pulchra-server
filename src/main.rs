@@ -1,3 +1,4 @@
+mod update_signature;
 mod reports;
 mod report_preparations;
 mod community_directory;
@@ -65,6 +66,9 @@ async fn main() {
 
 async fn run() -> Result<(), &'static str> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    if arguments.first().is_some_and(|arg| arg == "--verify-update") {
+        return update_signature::verify(&arguments[1..]);
+    }
     let migration = arguments.first().is_some_and(|arg| arg == "--migrate");
     let maintenance=arguments.first().is_some_and(|arg|arg=="--maintenance");
     let arguments = if migration||maintenance { &arguments[1..] } else { &arguments[..] };

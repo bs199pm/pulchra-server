@@ -1,3 +1,4 @@
+param([string]$Binary)
 $ErrorActionPreference='Stop'
 $source=Join-Path $PSScriptRoot '..\packaging\update-server.ps1'
 if (!(Test-Path -LiteralPath $source)) {throw 'Acceptance blocked: installed server has no automatic updater'}
@@ -16,10 +17,26 @@ try {
             digest="sha256:$digest";browser_download_url='https://github.com/bs199pm/pulchra-server/releases/download/v0.1.10/pulchra-server-0.1.10-windows-x86_64-setup.exe'},
         [pscustomobject]@{name='pulchra-server-0.1.10-linux-x86_64.tar.gz';state='uploaded'})}
     $script:installs=0
+    if (!$Binary) {
+        $guard=Join-Path $PSScriptRoot 'cargo_guard.py'
+        $Binary=python $guard path --relative 'x86_64-pc-windows-msvc/release/pulchra-server.exe'
+        if (!(Test-Path -LiteralPath $Binary)) {$Binary=python $guard path --relative 'release/pulchra-server.exe'}
+    }
+    Copy-Item -LiteralPath $Binary -Destination "$root\pulchra-server.exe"
+    $fixture=Join-Path $PSScriptRoot 'update-fixture-key.mjs'
+    node $fixture init $root
+    $file=Join-Path $root $script:release.assets[0].name
+    [IO.File]::WriteAllBytes($file,$script:payload)
+    $signature=[Convert]::FromBase64String((node $fixture sign $root $file))
+    $script:servedSignature=$null
     $script:offline=$false
     $script:installerExit=0
     function Invoke-RestMethod {param($Uri,$Headers,$TimeoutSec,[switch]$UseBasicParsing) Assert ($Uri -eq 'https://api.github.com/repos/bs199pm/pulchra-server/releases/latest') 'Wrong GitHub repository';if($script:offline){throw 'Network unavailable'};return $script:release}
     function Invoke-WebRequest {param($Uri,$Headers,$OutFile,$TimeoutSec,[switch]$UseBasicParsing)
+        if ($Uri.EndsWith('.sig')) {
+            if (!$script:servedSignature) {throw 'Signature unavailable'}
+            return [pscustomobject]@{RawContentStream=[IO.MemoryStream]::new($script:servedSignature)}
+        }
         Assert ($Uri.EndsWith('-windows-x86_64-setup.exe')) 'Windows selected another platform'
         [IO.File]::WriteAllBytes($OutFile,$script:payload)
     }
@@ -32,6 +49,13 @@ try {
         $process | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {}
         return $process
     }
+    foreach ($invalid in @('missing','wrong')) {
+        if ($invalid -eq 'wrong') {$script:servedSignature=New-Object byte[] 3309}
+        $rejected=$false
+        try {Invoke-ServerUpdate $root} catch {$rejected=$true}
+        Assert ($rejected -and $script:installs -eq 0) 'Unsigned or incorrectly signed installer accepted'
+    }
+    $script:servedSignature=$signature
     Invoke-ServerUpdate $root
     Assert ($script:installs -eq 1) 'New stable release was not installed'
     Invoke-ServerUpdate $root
@@ -76,4 +100,3 @@ try {
         Remove-Item -LiteralPath $root -Recurse -Force
     }
 }
-

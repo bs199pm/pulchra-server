@@ -15,7 +15,7 @@ class LinuxArchiveTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'packaging/linux').mkdir(parents=True)
-            for name in ('LICENSE-MIT', 'LICENSE-APACHE', 'packaging/linux/README.md',
+            for name in ('LICENSE-MIT', 'LICENSE-APACHE', 'packaging/linux/README.md', 'packaging/update-ml-dsa-65.pub',
                          'packaging/linux/server.example.json', 'packaging/linux/run-server.py'):
                 (root / name).write_text('{}')
             binary = root / 'server'
@@ -25,7 +25,7 @@ class LinuxArchiveTests(unittest.TestCase):
                 output = package.linux_archive(binary, '0.1.6', manifest)
                 with tarfile.open(output) as archive:
                     self.assertEqual(set(archive.getnames()), {'pulchra-server', 'LICENSE-MIT',
-                                     'LICENSE-APACHE', 'README.md', 'server.example.json', 'provenance.json', 'run-server.py'})
+                                     'LICENSE-APACHE', 'README.md', 'server.example.json', 'provenance.json', 'run-server.py', 'update-ml-dsa-65.pub'})
                     self.assertEqual(archive.getmember('pulchra-server').mode, 0o755)
                     self.assertEqual(archive.getmember('server.example.json').mode, 0o600)
                     digest = hashlib.sha256(archive.extractfile('pulchra-server').read()).hexdigest()

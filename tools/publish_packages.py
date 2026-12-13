@@ -16,7 +16,12 @@ def packages(directory, version):
         expected = hashlib.sha256(package.read_bytes()).hexdigest() + '  ' + package.name
         if checksum.read_text().strip() != expected:
             raise ValueError('Release checksum mismatch: ' + package.name)
-        result.extend([package, checksum])
+        signature = package.with_name(package.name + '.sig')
+        if not signature.is_file():
+            raise FileNotFoundError(signature)
+        subprocess.run(['node', str(Path(__file__).with_name('sign-update.mjs')),
+                        'verify', str(package)], check=True)
+        result.extend([package, checksum, signature])
     return result
 
 

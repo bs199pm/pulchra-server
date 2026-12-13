@@ -8,7 +8,8 @@ import publish_packages
 
 
 class PublishPackagesTests(unittest.TestCase):
-    def test_requires_both_packages_and_correct_checksums(self):
+    @patch.object(publish_packages.subprocess, 'run')
+    def test_requires_both_packages_and_correct_checksums(self, verify):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for suffix in ('windows-x86_64-setup.exe', 'linux-x86_64.tar.gz'):
@@ -18,7 +19,11 @@ class PublishPackagesTests(unittest.TestCase):
                 package.write_bytes(suffix.encode())
                 package.with_name(package.name+'.sha256').write_text(
                     hashlib.sha256(package.read_bytes()).hexdigest()+'  '+package.name+'\n')
-            self.assertEqual(len(publish_packages.packages(root, '0.1.7')), 4)
+                with self.assertRaises(FileNotFoundError):
+                    publish_packages.packages(root, '0.1.7')
+                package.with_name(package.name+'.sig').touch()
+            self.assertEqual(len(publish_packages.packages(root, '0.1.7')), 6)
+            self.assertEqual(verify.call_args.args[0][-2:], ['verify', str(package)])
             package.write_bytes(b'tampered')
             with self.assertRaises(ValueError):
                 publish_packages.packages(root, '0.1.7')

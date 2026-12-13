@@ -63,6 +63,9 @@ def main():
             text = text.replace('Pulchra Server address.lnk', identifier + '.lnk')
             text = text.replace("'PulchraServerUpdate-'", "'" + identifier + "-'")
             (fixture / 'packaging' / name).write_text(text, encoding='utf-8')
+        key_tool = source/'tools/update-fixture-key.mjs'
+        subprocess.run(['node', key_tool, 'init', workspace], check=True)
+        shutil.copy2(workspace/'update-ml-dsa-65.pub', fixture/'packaging')
         installer.ROOT = fixture
         cached_bundle = fixture / '.package-work/postgres.zip'
         shutil.copy2(bundle, cached_bundle)
@@ -95,16 +98,21 @@ if ($LASTEXITCODE) {throw 'Cannot seed database'}
             before = powershell(pid_script)
             size = second.stat().st_size
             digest = hashlib.sha256(second.read_bytes()).hexdigest()
+            signature = subprocess.check_output(['node', key_tool, 'sign', workspace, second], text=True)
             update_script = f"""
 $ErrorActionPreference='Stop'
 . {quote(root/'update-server.ps1')}
+$fixtureSignature=[Convert]::FromBase64String('{signature}')
 function Invoke-RestMethod {{param($Uri,$Headers,$TimeoutSec,[switch]$UseBasicParsing)
     if ($Uri -ne 'https://api.github.com/repos/bs199pm/pulchra-server/releases/latest') {{throw 'Wrong repository'}}
     return [pscustomobject]@{{tag_name='v90.0.2';draft=$false;prerelease=$false;assets=@(
         [pscustomobject]@{{name='pulchra-server-90.0.2-windows-x86_64-setup.exe';state='uploaded';size={size};digest='sha256:{digest}';
         browser_download_url='https://github.com/bs199pm/pulchra-server/releases/download/v90.0.2/pulchra-server-90.0.2-windows-x86_64-setup.exe'}})}}
 }}
-function Invoke-WebRequest {{param($Uri,$Headers,$OutFile,$TimeoutSec,[switch]$UseBasicParsing) Copy-Item -LiteralPath {quote(second)} -Destination $OutFile}}
+function Invoke-WebRequest {{param($Uri,$Headers,$OutFile,$TimeoutSec,[switch]$UseBasicParsing)
+    if ($Uri.EndsWith('.sig')) {{return [pscustomobject]@{{RawContentStream=[IO.MemoryStream]::new($fixtureSignature)}}}}
+    Copy-Item -LiteralPath {quote(second)} -Destination $OutFile
+}}
 Invoke-ServerUpdate {quote(root)}
 """
             print('Applying update to the running fixture server', flush=True)

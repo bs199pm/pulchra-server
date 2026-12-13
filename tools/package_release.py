@@ -30,6 +30,7 @@ def linux_archive(binary, version, manifest):
     try:
         with tarfile.open(staged, 'w:gz') as archive:
             files = [('pulchra-server', binary.read_bytes(), 0o755)]
+            files.append(('update-ml-dsa-65.pub', (ROOT/'packaging/update-ml-dsa-65.pub').read_bytes(), 0o644))
             for name in ('LICENSE-MIT', 'LICENSE-APACHE'):
                 files.append((name, (ROOT / name).read_bytes(), 0o644))
             for name in ('README.md', 'server.example.json', 'run-server.py'):

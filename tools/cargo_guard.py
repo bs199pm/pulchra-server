@@ -260,7 +260,7 @@ def tree_size(path: Path) -> int:
         dirs[:] = [name for name in dirs if not is_reparse(Path(current, name))]
         for name in files:
             try:
-                total += Path(current, name).stat(follow_symlinks=False).st_size
+                total += Path(current, name).lstat().st_size
             except (FileNotFoundError, PermissionError):
                 pass
     return total

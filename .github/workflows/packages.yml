@@ -25,6 +25,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.13.0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -82,6 +85,9 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.13.0
       - uses: actions/download-artifact@v4
         with:
           pattern: pulchra-server-*
@@ -90,6 +96,15 @@ jobs:
       - name: Publish both verified packages
         env:
           GH_TOKEN: ${{ github.token }}
+          PULCHRA_SERVER_ENCRYPTED_KEY: ${{ secrets.PULCHRA_SERVER_ENCRYPTED_KEY }}
+          PULCHRA_SERVER_UPDATE_PASSPHRASE: ${{ secrets.PULCHRA_SERVER_UPDATE_PASSPHRASE }}
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_REVISION: ${{ github.sha }}
-        run: python3 tools/publish_packages.py --version "$RELEASE_VERSION" --revision "$RELEASE_REVISION"
+        run: |
+          set -eu
+          umask 077
+          export PULCHRA_SERVER_SIGNING_DIRECTORY="$(mktemp -d)"
+          trap 'rm -rf "$PULCHRA_SERVER_SIGNING_DIRECTORY"' EXIT
+          printf '%s\n' "$PULCHRA_SERVER_ENCRYPTED_KEY" > "$PULCHRA_SERVER_SIGNING_DIRECTORY/update-ml-dsa-65.pk8"
+          node tools/sign-update.mjs sign "dist/pulchra-server-$RELEASE_VERSION-windows-x86_64-setup.exe" "dist/pulchra-server-$RELEASE_VERSION-linux-x86_64.tar.gz"
+          python3 tools/publish_packages.py --version "$RELEASE_VERSION" --revision "$RELEASE_REVISION"

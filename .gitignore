@@ -12,6 +12,8 @@ __pycache__/
 *.local.json
 *.pem
 *.key
+*.pk8
+*.dpapi
 
 /.package-work/
 

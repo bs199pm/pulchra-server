@@ -27,7 +27,8 @@ python3 /absolute/path/pulchra/run-server.py --config /absolute/path/server.json
 
 The supervisor runs migrations, starts the server, and checks GitHub on startup
 and every 15 minutes for a newer stable Linux x86-64 package. It verifies the
-release asset's SHA-256 and size before stopping the server, runs migrations with
+ML-DSA-65 signature using the installed server executable, then the release asset's SHA-256 and
+size before stopping the server, runs migrations with
 the new binary, and requires readiness before selecting the new installation.
 It also reloads the updater shipped with the new package. Windows assets,
 prereleases, repeats and downgrades are never installed. Failed downloads leave

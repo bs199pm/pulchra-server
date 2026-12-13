@@ -1,5 +1,12 @@
 param([ValidateSet('Check','Register','Unregister')][string]$Action='Check')
 $ErrorActionPreference='Stop'
+function Assert-ServerSignature([string]$Root,[string]$Name,[string]$Digest,[byte[]]$Signature) {
+    if ($Signature.Length -ne 3309) {throw 'Invalid server update signature'}
+    $binary=Join-Path $Root 'pulchra-server.exe'
+    Assert-UpdatePath $binary
+    & $binary --verify-update $Name $Digest ([Convert]::ToBase64String($Signature))
+    if ($LASTEXITCODE -ne 0) {throw 'Invalid server update signature'}
+}
 
 function Assert-UpdatePath([string]$Path) {
     if ((Get-Item -Force -LiteralPath $Path).Attributes -band [IO.FileAttributes]::ReparsePoint) {
@@ -39,6 +46,8 @@ function Invoke-ServerUpdate([string]$Root) {
         }
         $expected=$Matches[1]
         if ($asset.size -le 0 -or $asset.size -gt 2147483648) {throw 'Invalid installer size'}
+        $signature=Invoke-WebRequest -Uri ($url+'.sig') -Headers $headers -TimeoutSec 60 -UseBasicParsing
+        Assert-ServerSignature $Root $name $expected $signature.RawContentStream.ToArray()
         if (Test-Path -LiteralPath $download) {Assert-UpdatePath $download;Remove-Item -LiteralPath $download -Force}
         Invoke-WebRequest -Uri $url -Headers @{'User-Agent'='PulchraServer-Updater'} -OutFile $download -TimeoutSec 1800 -UseBasicParsing
         Assert-UpdatePath $download

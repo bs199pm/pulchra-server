@@ -4,6 +4,7 @@ Run on Linux with PULCHRA_TEST_ARCHIVE pointing at a built Linux archive and
 PULCHRA_TEST_DATABASE pointing at a disposable PostgreSQL database. Only the
 GitHub HTTP transport is replaced; package verification and restart are real.
 """
+import base64
 import hashlib
 import importlib.util
 import io
@@ -70,7 +71,8 @@ class SelectionTests(unittest.TestCase):
                 member.linkname = '/etc/passwd' if kind == tarfile.SYMTYPE else ''
                 archive.addfile(member)
             data = stream.getvalue()
-            with tempfile.TemporaryDirectory() as directory, patch.object(updater, 'request', return_value=io.BytesIO(data)):
+            with tempfile.TemporaryDirectory() as directory, patch.object(updater, 'request', return_value=io.BytesIO(data)), \
+                    patch.object(updater, 'verify_signature'):
                 with self.assertRaises(ValueError):
                     updater.stage(Path(directory), '90.0.2', release(data=data)['assets'][1])
                 self.assertFalse((Path(directory) / 'current').exists())
@@ -104,17 +106,23 @@ class UpgradeAcceptance(unittest.TestCase):
                 shutil.copy2(SOURCE / name, inputs / name)
             for name in ('README.md','server.example.json','run-server.py'):
                 shutil.copy2(SOURCE / 'packaging/linux' / name, inputs / 'packaging/linux' / name)
+            key_tool = SOURCE/'tools/update-fixture-key.mjs'
+            subprocess.run(['node', key_tool, 'init', root], check=True)
+            shutil.copy2(root/'update-ml-dsa-65.pub', inputs/'packaging')
             manifest['version'] = '90.0.2'
             with patch.object(package_release, 'ROOT', inputs):
                 archive = package_release.linux_archive(root / 'pulchra-server', '90.0.2', manifest)
             data = archive.read_bytes()
             metadata = release(data=data)
+            def sign_fixture():
+                return base64.b64decode(subprocess.check_output(['node', key_tool, 'sign', root, archive]))
+            signature = sign_fixture()
             downloaded = []
             def transport(url):
                 if url == updater.API:
                     return io.BytesIO(json.dumps(metadata).encode())
                 downloaded.append(url)
-                return io.BytesIO(data)
+                return io.BytesIO(signature if url.endswith('.sig') else data)
             child = updater.start(root, config)
             original_pid = child.pid
             try:
@@ -133,7 +141,7 @@ class UpgradeAcceptance(unittest.TestCase):
                     repeated, changed = updater.update(root, config, child)
                     self.assertFalse(changed)
                     self.assertEqual(repeated.pid, child.pid)
-                self.assertTrue(all(url.endswith('-linux-x86_64.tar.gz') for url in downloaded))
+                self.assertTrue(all(url.removesuffix('.sig').endswith('-linux-x86_64.tar.gz') for url in downloaded))
                 # A verified but unusable executable must restart the previous version.
                 broken = inputs / 'broken'
                 broken.write_bytes(b'\x7fELF\x02\x01'+bytes(12)+b'\x3e\x00')
@@ -142,6 +150,7 @@ class UpgradeAcceptance(unittest.TestCase):
                     archive = package_release.linux_archive(broken, '90.0.3', manifest)
                 data = archive.read_bytes()
                 metadata = release('90.0.3', data)
+                signature = sign_fixture()
                 with patch.object(updater, 'request', side_effect=transport):
                     child, changed = updater.update(root, config, child)
                 self.assertFalse(changed)
@@ -152,7 +161,7 @@ class UpgradeAcceptance(unittest.TestCase):
                 # Rewrite only HTTP transport in these private fixture packages.
                 class Feed(BaseHTTPRequestHandler):
                     def do_GET(self):
-                        body = json.dumps(metadata).encode() if self.path == '/latest' else data
+                        body = {'/latest': json.dumps(metadata).encode(), '/package': data, '/signature': signature}[self.path]
                         self.send_response(200)
                         self.end_headers()
                         self.wfile.write(body)
@@ -162,7 +171,7 @@ class UpgradeAcceptance(unittest.TestCase):
                 threading.Thread(target=feed.serve_forever, daemon=True).start()
                 original = (SOURCE / 'packaging/linux/run-server.py').read_text()
                 fixture = original.replace('urllib.request.Request(url, headers={',
-                    f'urllib.request.Request("http://127.0.0.1:{feed.server_port}/" + ("latest" if url == API else "package"), headers={{')
+                    f'urllib.request.Request("http://127.0.0.1:{feed.server_port}/" + ("latest" if url == API else "signature" if url.endswith(".sig") else "package"), headers={{')
                 (root / 'run-server.py').write_text(fixture)
                 (inputs / 'packaging/linux/run-server.py').write_text(fixture)
                 (root / 'current').unlink()
@@ -171,6 +180,7 @@ class UpgradeAcceptance(unittest.TestCase):
                     archive = package_release.linux_archive(root/'pulchra-server', '90.0.4', manifest)
                 data = archive.read_bytes()
                 metadata = release('90.0.4', data)
+                signature = sign_fixture()
                 supervisor = subprocess.Popen(['python3', str(root/'run-server.py'), '--config', str(config)])
                 try:
                     deadline = time.monotonic()+30
