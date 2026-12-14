@@ -130,6 +130,7 @@ async fn run() -> Result<(), &'static str> {
         .route("/v1/profiles/{id}/posts",get(posts::list))
         .route("/v1/post-feed",post(posts::feed))
         .route("/v1/posts/order",post(posts::order))
+        .route("/v1/scopes/{scope}/public-post",get(posts::public_copy).post(posts::store_public_copy))
         .route("/v1/scopes/{scope}/post-embed",get(posts::embed))
         .route("/v1/scopes/{scope}/post",get(posts::read))
         .route("/v1/scopes/{scope}/post-view",post(posts::view))

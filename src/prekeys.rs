@@ -71,6 +71,14 @@ pub(crate) async fn publish(State(config):State<Arc<Config>>,headers:HeaderMap,r
         }
         tx.query("SELECT pg_notify('pulchra_prekey_change',encode($1::bytea,'hex')) WHERE EXISTS
             (SELECT 1 FROM channel_overwrites WHERE pending_view AND subject_kind=2 AND subject_id=$2)",&[&recipient,&identity]).await.map_err(|_|unavailable())?;
+        // A post join can wake the author before the reader's offer exists.
+        // Wake the addressed device again once it can actually provision the key.
+        tx.query("SELECT pg_notify('pulchra_device_scope',encode($1::bytea,'hex')||':'||encode(s.id,'hex'))
+            FROM history_requests h JOIN scopes s ON s.id=h.scope_id
+            JOIN devices author ON author.identity_id=s.owner_identity AND author.id=$1
+            WHERE h.device_id=$2 AND s.kind='post' AND NOT s.deleted
+              AND NOT EXISTS (SELECT 1 FROM recipient_packages k WHERE k.scope_id=s.id
+                  AND k.device_id=h.device_id AND k.key_epoch=s.key_epoch)",&[&recipient,&owner]).await.map_err(|_|unavailable())?;
     }
     tx.commit().await.map_err(|_|unavailable())?;
     Ok((StatusCode::CREATED,Json(json!({"id":STANDARD.encode(id)}))))

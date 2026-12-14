@@ -56,7 +56,7 @@ async fn post_object(tx:&Transaction<'_>,scope:&Vec<u8>,require_sharing:bool)->R
 pub async fn share(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>,p:&BTreeMap<u64,V>)->Result<(),Error>{post_object(tx,scope,true).await?;let receipt=fixed(&p[&0])?;if tx.query_opt("SELECT receipt FROM post_shares WHERE scope_id=$1 AND actor=$2 AND receipt=$3",&[scope,actor,&receipt]).await.map_err(|_|unavailable())?.is_none(){let count:i64=tx.query_one("SELECT count(*) FROM post_shares WHERE scope_id=$1",&[scope]).await.map_err(|_|unavailable())?.get(0);if count>=65536{return Err(Error(axum::http::StatusCode::TOO_MANY_REQUESTS,"post_share_limit"));}tx.execute("INSERT INTO post_shares VALUES($1,$2,$3)",&[scope,actor,&receipt]).await.map_err(|_|unavailable())?;}Ok(())}
 pub async fn embed(State(config):State<Arc<Config>>,headers:HeaderMap,Path(scope):Path<String>)->Result<Json<Value>,Error>{read_post(config,headers,scope,true).await}
 pub async fn read(State(config):State<Arc<Config>>,headers:HeaderMap,Path(scope):Path<String>)->Result<Json<Value>,Error>{read_post(config,headers,scope,false).await}
-async fn read_post(config:Arc<Config>,headers:HeaderMap,scope:String,require_sharing:bool)->Result<Json<Value>,Error>{let scope=parse_id("scope_",&scope).map_err(|_|invalid())?.to_vec();let mut connection=storage::connect_ready(&config).await.map_err(|_|unavailable())?;let tx=connection.client.transaction().await.map_err(|_|unavailable())?;let actor=auth::authenticate(&tx,&config,&headers).await?;let root=crate::channels::lock(&tx,&scope,false).await?;crate::channels::require_device(&tx,&scope,&root,&actor.identity.to_vec(),&actor.device.to_vec(),1).await?;let (object,sharing_enabled)=post_object(&tx,&scope,require_sharing).await?;if tx.query_opt("SELECT 1 FROM case_post_hides WHERE scope_id=$1 AND object_id=$2 LIMIT 1",&[&scope,&object]).await.map_err(|_|unavailable())?.is_some(){return Err(forbidden())}
+async fn read_post(config:Arc<Config>,headers:HeaderMap,scope:String,require_sharing:bool)->Result<Json<Value>,Error>{let scope=parse_id("scope_",&scope).map_err(|_|invalid())?.to_vec();let mut connection=storage::connect_ready(&config).await.map_err(|_|unavailable())?;let tx=connection.client.transaction().await.map_err(|_|unavailable())?;let actor=auth::authenticate(&tx,&config,&headers).await?;let root=crate::channels::lock(&tx,&scope,false).await?;if !public_copy_ready(&tx,&scope,&actor.identity.to_vec(),None).await?{crate::channels::require_device(&tx,&scope,&root,&actor.identity.to_vec(),&actor.device.to_vec(),1).await?;}let (object,sharing_enabled)=post_object(&tx,&scope,require_sharing).await?;if tx.query_opt("SELECT 1 FROM case_post_hides WHERE scope_id=$1 AND object_id=$2 LIMIT 1",&[&scope,&object]).await.map_err(|_|unavailable())?.is_some(){return Err(forbidden())}
  let row=tx.query_one("SELECT e.record,e.ed_signature,e.ml_signature,e.accepted_at_ms FROM content_objects o JOIN events e ON e.scope_id=o.scope_id AND e.sequence=o.current_sequence WHERE o.scope_id=$1 AND o.object_id=$2",&[&scope,&object]).await.map_err(|_|unavailable())?;let count:i64=tx.query_one("SELECT count(*) FROM post_shares WHERE scope_id=$1",&[&scope]).await.map_err(|_|unavailable())?.get(0);let event=crate::history::envelope(&tx,&row).await?;let mut result=json!({"objectId":human_id("obj_",&object.as_slice().try_into().map_err(|_|unavailable())?),"shareCount":count.to_string(),"event":event});
  if !require_sharing{let reactions:i64=tx.query_one("SELECT count(*) FROM reactions WHERE scope_id=$1 AND object_id=$2 AND active",&[&scope,&object]).await.map_err(|_|unavailable())?.get(0);result["viewCount"]=json!(view_count(&tx,&scope,&actor.identity.to_vec()).await?);result["reactionCount"]=json!(reactions.to_string());result["sharingEnabled"]=json!(sharing_enabled);result["updatedAtMs"]=json!(row.get::<_,Option<i64>>(3).map(|n|n.to_string()));}
  tx.commit().await.map_err(|_|unavailable())?;Ok(Json(result))
@@ -71,7 +71,7 @@ async fn view_count(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>)->Result<O
 pub async fn view(State(config):State<Arc<Config>>,headers:HeaderMap,Path(scope):Path<String>)->Result<Json<Value>,Error>{
  let scope=parse_id("scope_",&scope).map_err(|_|invalid())?.to_vec();let mut connection=storage::connect_ready(&config).await.map_err(|_|unavailable())?;let tx=connection.client.transaction().await.map_err(|_|unavailable())?;
  let actor=auth::authenticate(&tx,&config,&headers).await?;let root=crate::channels::lock(&tx,&scope,true).await?;let identity=actor.identity.to_vec();
- crate::channels::require_device(&tx,&scope,&root,&identity,&actor.device.to_vec(),1).await?;post_object(&tx,&scope,false).await?;
+ if !public_copy_ready(&tx,&scope,&identity,None).await?{crate::channels::require_device(&tx,&scope,&root,&identity,&actor.device.to_vec(),1).await?;}post_object(&tx,&scope,false).await?;
  let owner:Vec<u8>=tx.query_one("SELECT owner_identity FROM scopes WHERE id=$1",&[&scope]).await.map_err(|_|unavailable())?.get(0);let mut last=None;
  if owner!=identity{
   let now=auth::now()?;let prior=tx.query_opt("SELECT last_incremented_at FROM post_views WHERE scope_id=$1 AND actor=$2",&[&scope,&identity]).await.map_err(|_|unavailable())?;last=prior.as_ref().map(|r|r.get::<_,i64>(0));
@@ -97,4 +97,55 @@ pub async fn feed(State(config):State<Arc<Config>>,headers:HeaderMap,Json(input)
  let mut items=Vec::new();let mut next=None;
  for row in rows{let owner:Vec<u8>=row.get(1);let object:Vec<u8>=row.get(2);let time:i64=row.get(3);if time<0{return Err(unavailable())}let operation=human_id("op_",&object.as_slice().try_into().map_err(|_|unavailable())?);let sort_key=format!("{time:020}#{operation}");next=Some(sort_key.clone());items.push(json!({"identityId":human_id("pid_",&owner.as_slice().try_into().map_err(|_|unavailable())?),"operationId":operation,"sortKey":sort_key}));}
  tx.commit().await.map_err(|_|unavailable())?;Ok(Json(json!({"items":items,"next":next})))
+}
+
+// Publication is bound to the current signed version. Editing the object
+// invalidates its previous public copy without an asynchronous cleanup task.
+async fn public_version(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>)->Result<Option<(Vec<u8>,Vec<u8>,i64)>,Error>{
+    crate::channels::lock(tx,scope,false).await?;
+    let row=tx.query_opt("SELECT s.owner_identity,o.object_id,o.current_sequence FROM scopes s JOIN content_objects o ON o.scope_id=s.id AND o.object_id=s.post_object WHERE s.id=$1 AND s.kind='post' AND NOT s.deleted AND NOT s.followers_only AND NOT o.deleted AND EXISTS(SELECT 1 FROM accounts a WHERE a.id=s.owner_identity AND a.active) AND NOT EXISTS(SELECT 1 FROM case_post_hides h WHERE h.scope_id=s.id AND h.object_id=o.object_id)",&[scope]).await.map_err(|_|unavailable())?;
+    let Some(row)=row else{return Ok(None)};
+    let owner:Vec<u8>=row.get(0);
+    if policy(tx,&owner,actor).await?.0!=0{return Ok(None)}
+    Ok(Some((owner,row.get(1),row.get(2))))
+}
+
+pub async fn public_copy(State(config):State<Arc<Config>>,headers:HeaderMap,Path(scope):Path<String>)->Result<Json<Value>,Error>{
+    let scope=parse_id("scope_",&scope).map_err(|_|invalid())?.to_vec();
+    let mut c=storage::connect_ready(&config).await.map_err(|_|unavailable())?;
+    let tx=c.client.transaction().await.map_err(|_|unavailable())?;
+    let actor=auth::authenticate(&tx,&config,&headers).await?.identity.to_vec();
+    let Some((owner,object,sequence))=public_version(&tx,&scope,&actor).await? else{return Ok(Json(Value::Null))};
+    let row=tx.query_one("SELECT CASE WHEN public_post_sequence=current_sequence THEN public_post_copy END FROM content_objects WHERE scope_id=$1 AND object_id=$2",&[&scope,&object]).await.map_err(|_|unavailable())?;
+    let bytes:Option<Vec<u8>>=row.get(0);
+    let copy:Option<Value>=bytes.as_deref().map(serde_json::from_slice).transpose().map_err(|_|unavailable())?;
+    Ok(Json(json!({"sequence":sequence.to_string(),"ready":copy.is_some(),"copy":if actor==owner{None}else{copy}})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicCopy{sequence:String,copy:Value}
+pub async fn store_public_copy(State(config):State<Arc<Config>>,headers:HeaderMap,Path(scope):Path<String>,Json(input):Json<PublicCopy>)->Result<Json<Value>,Error>{
+    let scope=parse_id("scope_",&scope).map_err(|_|invalid())?.to_vec();
+    let bytes=serde_json::to_vec(&input.copy).map_err(|_|invalid())?;
+    if bytes.len()>256*1024{return Err(invalid())}
+    let mut c=storage::connect_ready(&config).await.map_err(|_|unavailable())?;
+    let tx=c.client.transaction().await.map_err(|_|unavailable())?;
+    let actor=auth::authenticate(&tx,&config,&headers).await?.identity.to_vec();
+    let (owner,object,sequence)=public_version(&tx,&scope,&actor).await?.ok_or_else(forbidden)?;
+    if owner!=actor{return Err(forbidden())}
+    if sequence.to_string()!=input.sequence{return Err(conflict())}
+    if tx.execute("UPDATE content_objects SET public_post_sequence=$3,public_post_copy=$4 WHERE scope_id=$1 AND object_id=$2 AND current_sequence=$3",&[&scope,&object,&sequence,&bytes]).await.map_err(|_|unavailable())?!=1{return Err(conflict())}
+    tx.commit().await.map_err(|_|unavailable())?;
+    Ok(Json(json!(true)))
+}
+pub async fn public_copy_ready(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>,file:Option<&str>)->Result<bool,Error>{
+    let Some((_,object,sequence))=public_version(tx,scope,actor).await? else{return Ok(false)};
+    let row=tx.query_opt("SELECT CASE WHEN $4::boolean THEN public_post_copy END FROM content_objects WHERE scope_id=$1 AND object_id=$2 AND public_post_sequence=$3",&[scope,&object,&sequence,&file.is_some()]).await.map_err(|_|unavailable())?;
+    let Some(row)=row else{return Ok(false)};
+    if let Some(file)=file{
+        let copy:Value=serde_json::from_slice(&row.get::<_,Vec<u8>>(0)).map_err(|_|unavailable())?;
+        return Ok(copy["body"]["files"].get(file).is_some())
+    }
+    Ok(true)
 }
