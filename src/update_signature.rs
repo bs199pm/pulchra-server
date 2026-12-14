@@ -10,7 +10,13 @@ pub fn verify(args: &[OsString]) -> Result<(), &'static str> {
         return Err("invalid update metadata");
     }
     let pin = std::env::current_exe().map_err(|_| "missing installed executable")?.with_file_name("update-ml-dsa-65.pub");
-    let raw = fs::read(pin).map_err(|_| "missing update public key")?;
+    // Pre-signature supervisors copied the executable but omitted its key file.
+    let raw = match fs::read(pin) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound =>
+            include_bytes!("../packaging/update-ml-dsa-65.pub").to_vec(),
+        Err(_) => return Err("cannot read update public key"),
+    };
     let encoded = EncodedVerifyingKey::<MlDsa65>::try_from(raw.as_slice()).map_err(|_| "invalid update public key")?;
     let bytes = STANDARD.decode(signature.to_str().ok_or("invalid signature")?).map_err(|_| "invalid signature encoding")?;
     let sig = Signature::<MlDsa65>::try_from(bytes.as_slice()).map_err(|_| "invalid update signature")?;
