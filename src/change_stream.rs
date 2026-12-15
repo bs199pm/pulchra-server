@@ -21,7 +21,7 @@ enum Hint {
 }
 type Listeners = HashMap<Vec<u8>,broadcast::Sender<Hint>>;
 #[derive(serde::Deserialize)]
-pub struct Options {detailed:Option<bool>,signals:Option<bool>,inbox:Option<bool>,channel_keys:Option<bool>,bot_calls:Option<bool>,command_windows:Option<bool>,conversations:Option<bool>,presence:Option<String>}
+pub struct Options {detailed:Option<bool>,signals:Option<bool>,viewing:Option<bool>,inbox:Option<bool>,channel_keys:Option<bool>,bot_calls:Option<bool>,command_windows:Option<bool>,conversations:Option<bool>,presence:Option<String>}
 #[derive(Clone,Default)]
 pub struct Changes(Arc<Mutex<Option<Listeners>>>,Arc<Mutex<HashMap<Vec<u8>,HashMap<Vec<u8>,usize>>>>);
 
@@ -270,6 +270,7 @@ pub async fn open(State(config):State<Arc<Config>>,Extension(changes):Extension<
             if matches!(&hint,Hint::ChannelKey(_))&&!keys{continue;}
             if matches!(&hint,Hint::Inbox)&&!inbox{continue;}
             if matches!(&hint,Hint::Conversations)&&!conversations{continue;}
+            if matches!(&hint,Hint::Signal{kind,..} if kind=="viewing") && options.viewing!=Some(true){continue;}
             if matches!(&hint,Hint::Signal{..})&&!signals{continue;}
             if allowed(&config,&headers,&hint).await.ok()?{
                 let (scope,kind)=match hint{Hint::Insights{root,..}=>{let root=pulchra_server::security::human_id("scope_",&root.as_slice().try_into().ok()?);break if detailed{format!("insights/{root}")}else{root}},Hint::Report{root,..}=>break pulchra_server::security::human_id("scope_",&root.as_slice().try_into().ok()?),Hint::Presence(identity)=>break format!("presence/{}",pulchra_server::security::human_id("pid_",&identity.as_slice().try_into().ok()?)),Hint::Conversations=>break "conversations".to_owned(),Hint::AuthorityChanged=>{

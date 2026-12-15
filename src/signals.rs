@@ -16,7 +16,7 @@ pub(crate) fn fence()->Result<Value,Error>{
 }
 #[derive(Deserialize)] pub struct LeaseOptions { ordered:Option<bool> }
 fn entries()->&'static Mutex<HashMap<Key,Signal>>{SIGNALS.get_or_init(||Mutex::new(HashMap::new()))}
-fn ttl(kind:&str)->Result<i64,Error>{match kind{"typing"=>Ok(8),"presence"|"call"|"activity"=>Ok(30),_=>Err(invalid())}}
+fn ttl(kind:&str)->Result<i64,Error>{match kind{"typing"=>Ok(8),"presence"|"call"|"activity"|"viewing"=>Ok(30),_=>Err(invalid())}}
 pub(crate) fn permission(kind:&str)->i64 {match kind {"typing"=>3,"call"=>1|(1<<6),"activity"=>1|(1<<14),_=>1}}
 pub async fn session(State(config):State<Arc<Config>>,Query(options):Query<LeaseOptions>,headers:HeaderMap)->Result<Json<Value>,Error>{let mut connection=storage::connect_ready(&config).await.map_err(|_|unavailable())?;let tx=connection.client.transaction().await.map_err(|_|unavailable())?;auth::authenticate(&tx,&config,&headers).await?;tx.commit().await.map_err(|_|unavailable())?;let mut lease=json!({"bootId":STANDARD.encode(boot()?),"serverTime":auth::now()?.to_string(),"typingSeconds":8,"presenceSeconds":30,"callSeconds":30,"activitySeconds":30,"mediaService":null,"mediaCredentialsAvailable":false});if options.ordered==Some(true){lease["order"]=fence()?["order"].clone();}Ok(Json(lease))}
 #[derive(Deserialize)]#[serde(rename_all="camelCase",deny_unknown_fields)]pub struct Signed{record:String,ed25519:String,ml_dsa65:String}
@@ -26,7 +26,7 @@ pub async fn publish(State(config):State<Arc<Config>>,axum::Extension(changes):a
  if scope!=identity||plain.len()!=4||plain[..3]!=[V::Unsigned(1),V::Text("presence".into()),V::Bool(active)]{return Err(invalid())}
  if active{if !matches!(&plain[3],V::Text(status) if matches!(status.as_str(),"online"|"away"|"busy"|"offline")){return Err(invalid())}}else if plain[3]!=V::Null{return Err(invalid())}
  }else{encrypted_message(&p[&1])?;}
- if matches!(kind.as_str(),"typing"|"presence") && revision as u64>=ORDER.load(std::sync::atomic::Ordering::Relaxed){return Err(invalid())}
+ if matches!(kind.as_str(),"typing"|"presence"|"viewing") && revision as u64>=ORDER.load(std::sync::atomic::Ordering::Relaxed){return Err(invalid())}
  if instance.as_slice()!=boot()?{return Err(conflict());}let now=auth::now()?;let expires=issued.checked_add(seconds).ok_or_else(invalid)?;if revision==0||issued>now+2||expires<=now{return Err(invalid());}
  let mut connection=storage::connect_ready(&config).await.map_err(|_|unavailable())?;let tx=connection.client.transaction().await.map_err(|_|unavailable())?;let actor=auth::authenticate(&tx,&config,&headers).await?;if actor.identity.as_slice()!=identity||actor.device.as_slice()!=device{return Err(auth::unauthorized());}if !actor.scopes.contains(&1){return Err(forbidden());}actor.signing.verify(&record,&ed,&ml).map_err(|_|auth::unauthorized())?;if kind!="presence"{let root=channels::lock(&tx,&scope,false).await?;channels::require_device(&tx,&scope,&root,&identity,&device,permission(kind)).await?;}
  let hash=digest(&[&record,&ed,&ml]);let key=(scope.clone(),device.clone(),kind.clone());{
