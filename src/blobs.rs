@@ -174,9 +174,9 @@ pub async fn download(State(config):State<Arc<Config>>,headers:HeaderMap,Path((i
 
 /// One bounded maintenance batch. Retrying a filesystem/DB interruption is safe:
 /// a missing already-removed file is success; quota is released only at commit.
-pub async fn maintain(config:&Config)->Result<usize,Error>{
+pub async fn maintain(config:&Config,discarded_posts_only:bool)->Result<usize,Error>{
     let mut connection=storage::connect_ready(config).await.map_err(|_|unavailable())?;
-    let candidates=connection.client.query("SELECT id FROM blobs WHERE NOT reclaimed AND (state='deleted' OR(state='uploading' AND created_at<now()-($1::bigint*interval '1 second'))) ORDER BY created_at,id LIMIT 32",&[&(config.blob_upload_ttl_seconds as i64)]).await.map_err(|_|unavailable())?;
+    let candidates=connection.client.query("SELECT id FROM blobs WHERE NOT reclaimed AND (NOT $2::boolean OR (state='deleted' AND EXISTS(SELECT 1 FROM scopes WHERE scopes.id=blobs.scope_id AND kind='post' AND deleted AND post_object IS NULL))) AND (state='deleted' OR(state='uploading' AND created_at<now()-($1::bigint*interval '1 second'))) ORDER BY created_at,id LIMIT 32",&[&(config.blob_upload_ttl_seconds as i64),&discarded_posts_only]).await.map_err(|_|unavailable())?;
     let mut count=0;
     for candidate in candidates{
         let id:Vec<u8>=candidate.get(0);let tx=connection.client.transaction().await.map_err(|_|unavailable())?;

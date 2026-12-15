@@ -82,7 +82,7 @@ async fn run() -> Result<(), &'static str> {
         return Ok(());
     }
     if maintenance {
-        let reclaimed=blobs::maintain(&config).await.map_err(|_|"blob maintenance failed")?;
+        let reclaimed=blobs::maintain(&config,false).await.map_err(|_|"blob maintenance failed")?;
         println!("{}",json!({"reclaimed":reclaimed,"batchLimit":32}));return Ok(());
     }
     tokio::fs::create_dir_all(&config.blob_dir).await.map_err(|_| "blob directory unavailable")?;
@@ -93,6 +93,7 @@ async fn run() -> Result<(), &'static str> {
     // Each address forwarding to this running server can answer the same fresh challenge.
     let mut route_secret = [0u8; 32];
     getrandom::fill(&mut route_secret).map_err(|_| "route verification unavailable")?;
+    let maintenance_config=config.clone();
     let app = Router::new()
         .route("/v1/route-proof/{nonce}", get(move |axum::extract::Path(nonce): axum::extract::Path<String>| async move {
             use base64::{Engine, engine::general_purpose::STANDARD};
@@ -129,6 +130,7 @@ async fn run() -> Result<(), &'static str> {
         .route("/v1/profiles/{id}/chat",get(profile_chat::lookup))
         .route("/v1/profiles/{id}/posts",get(posts::list))
         .route("/v1/post-feed",post(posts::feed))
+        .route("/v1/posts/discard-upload",post(posts::discard_upload))
         .route("/v1/posts/order",post(posts::order))
         .route("/v1/scopes/{scope}/public-post",get(posts::public_copy).post(posts::store_public_copy))
         .route("/v1/scopes/{scope}/post-embed",get(posts::embed))
@@ -211,6 +213,12 @@ async fn run() -> Result<(), &'static str> {
         .layer(axum::Extension(changes.clone()))
         .with_state(Arc::new(config));
     tokio::spawn(async {loop{tokio::time::sleep(std::time::Duration::from_secs(5)).await;admission::snapshot();}});
+    tokio::spawn(async move {
+        loop {
+            if blobs::maintain(&maintenance_config,true).await.is_err(){eprintln!("Blob maintenance will retry");}
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+    });
     println!("listening {address}");
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {shutdown().await;changes.close();})

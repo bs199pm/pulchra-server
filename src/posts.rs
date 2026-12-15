@@ -6,6 +6,30 @@ pub fn validate(kind:&str,p:&BTreeMap<u64,V>)->Result<(),Error>{match kind{
  "post.create"=>{fields(p,2)?;package(&p[&0])?;if !matches!(p[&1],V::Bool(_)){return Err(invalid());}},
  "post.share"=>{fields(p,1)?;fixed(&p[&0])?;},
  "post.audience"=>{fields(p,1)?;if !matches!(p[&0],V::Bool(_)){return Err(invalid());}},"post.join"=>fields(p,0)?,_=>return Err(invalid()),}Ok(())}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields,rename_all="camelCase")]
+pub struct DiscardUpload {scope_id:String}
+
+pub async fn discard_upload(State(config):State<Arc<Config>>,headers:HeaderMap,Json(input):Json<DiscardUpload>)->Result<axum::http::StatusCode,Error>{
+ let scope=parse_id("scope_",&input.scope_id).map_err(|_|invalid())?.to_vec();
+ let mut connection=storage::connect_ready(&config).await.map_err(|_|unavailable())?;
+ let tx=connection.client.transaction().await.map_err(|_|unavailable())?;
+ let actor=auth::authenticate(&tx,&config,&headers).await?;
+ if !actor.scopes.contains(&1){return Err(forbidden())}
+ // Publication and chunk writes take the same scope lock. Once discarded,
+ // the tombstone fences a late reserve, commit or publish.
+ let row=tx.query_opt("SELECT post_object IS NULL AND NOT deleted FROM scopes WHERE id=$1 AND kind='post' AND owner_identity=$2 FOR UPDATE",&[&scope,&actor.identity.to_vec()]).await.map_err(|_|unavailable())?;
+ if let Some(row)=row{
+  if row.get::<_,bool>(0){
+   tx.execute("UPDATE scopes SET deleted=true WHERE id=$1",&[&scope]).await.map_err(|_|unavailable())?;
+   tx.execute("UPDATE blob_references SET active=false WHERE active AND blob_id IN (SELECT id FROM blobs WHERE scope_id=$1)",&[&scope]).await.map_err(|_|unavailable())?;
+   tx.execute("UPDATE blobs SET state='deleted',source_sequence=NULL WHERE scope_id=$1 AND NOT reclaimed",&[&scope]).await.map_err(|_|unavailable())?;
+  }
+ }
+ tx.commit().await.map_err(|_|unavailable())?;
+ Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
 pub async fn create(tx:&Transaction<'_>,scope:&Vec<u8>,p:&BTreeMap<u64,V>)->Result<(),Error>{let V::Bool(followers)=p[&1] else{return Err(invalid());};tx.execute("UPDATE scopes SET kind='post',followers_only=$2 WHERE id=$1",&[scope,&followers]).await.map_err(|_|unavailable())?;Ok(())}
 async fn policy(tx:&Transaction<'_>,owner:&Vec<u8>,actor:&Vec<u8>)->Result<(i16,bool),Error>{social::policy_lock(tx,owner,false).await?;social::pair_lock(tx,actor,owner,false).await?;if social::blocked(tx,actor,owner).await?{return Err(forbidden());}let permission=tx.query_opt("SELECT posts_permission FROM social_policies WHERE identity_id=$1",&[owner]).await.map_err(|_|unavailable())?.map(|r|r.get::<_,i16>(0)).unwrap_or(0);let follower=tx.query_opt("SELECT actor FROM social_edges WHERE actor=$1 AND target=$2 AND kind='follow' AND state='active'",&[actor,owner]).await.map_err(|_|unavailable())?.is_some();Ok((permission,follower))}
 pub async fn access(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>)->Result<(),Error>{let row=tx.query_one("SELECT owner_identity,followers_only FROM scopes WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?;let owner:Vec<u8>=row.get(0);if &owner==actor{return Ok(());}let (permission,follower)=policy(tx,&owner,actor).await?;if permission==2||((permission==1||row.get::<_,bool>(1))&&!follower){return Err(forbidden());}Ok(())}
