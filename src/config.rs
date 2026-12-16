@@ -28,8 +28,9 @@ pub struct Config {
     pub behind_tls_proxy: bool,
     #[serde(default = "challenge_lifetime")]
     pub challenge_ttl_seconds: u32,
-    #[serde(default="blob_quota")]
-    pub blob_account_quota_bytes:u64,
+    // Accept existing server configurations that specified the former account quota.
+    #[serde(default, rename="blob_account_quota_bytes")]
+    _legacy_blob_quota:Option<u64>,
     #[serde(default="blob_ttl")]
     pub blob_upload_ttl_seconds:u32,
     #[serde(default="social_limit")]
@@ -37,7 +38,6 @@ pub struct Config {
 }
 
 fn social_limit()->u32 {16384}
-fn blob_quota()->u64 {16777216}
 fn blob_ttl()->u32 {86400}
 
 fn challenge_lifetime() -> u32 { 60 }
@@ -55,7 +55,7 @@ impl Config {
 
     fn validate(&self) -> Result<(), &'static str> {
         if !(1..=16384).contains(&self.social_edge_limit){return Err("invalid social edge limit");}
-        if self.blob_account_quota_bytes==0||self.blob_account_quota_bytes>1099511627776||!(1..=604800).contains(&self.blob_upload_ttl_seconds){return Err("invalid blob quota/expiry bounds");}
+        if !(1..=604800).contains(&self.blob_upload_ttl_seconds){return Err("invalid blob upload expiry");}
         if !(1..=60).contains(&self.challenge_ttl_seconds) { return Err("challenge lifetime must be 1..60 seconds"); }
         if let Some(media)=&self.media {
             let address=media.advertised_address;

@@ -37,14 +37,6 @@ pub async fn apply(tx:&Transaction<'_>,config:&Config,scope:&Vec<u8>,device:&Vec
     let id=fixed(&p[&0])?;
     if kind=="blob.reserve"{
         let length=counter(&p[&1])?;let hash=fixed(&p[&2])?;
-        let community:bool=tx.query_one("SELECT kind='community' FROM scopes WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?.get(0);
-        if !community {
-            let identity:Vec<u8>=tx.query_one("SELECT identity_id FROM devices WHERE id=$1",&[device]).await.map_err(|_|unavailable())?.get(0);
-            let lock=i64::from_be_bytes(digest(&[b"blob-quota",&identity])[..8].try_into().map_err(|_|invalid())?);
-            tx.query_one("SELECT pg_advisory_xact_lock($1)",&[&lock]).await.map_err(|_|unavailable())?;
-            let usage=tx.query_one("SELECT COALESCE(sum(b.length),0)::bigint,count(*) FROM blobs b JOIN devices d ON d.id=b.owner_device JOIN scopes s ON s.id=b.scope_id WHERE s.kind<>'community' AND d.identity_id=$1 AND NOT b.reclaimed",&[&identity]).await.map_err(|_|unavailable())?;
-            if usage.get::<_,i64>(0) as u64+length as u64>config.blob_account_quota_bytes||usage.get::<_,i64>(1)>=128{return Err(Error(StatusCode::TOO_MANY_REQUESTS,"blob_quota"));}
-        }
         if tx.execute("INSERT INTO blobs(id,scope_id,owner_device,length,ciphertext_hash) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",&[&id,scope,device,&length,&hash]).await.map_err(|_|unavailable())?!=1{return Err(conflict());}return Ok(());
     }
     let row=tx.query_opt("SELECT length,ciphertext_hash,owner_device,state FROM blobs WHERE id=$1 AND scope_id=$2 FOR UPDATE",&[&id,scope]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;
