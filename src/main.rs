@@ -6,6 +6,7 @@ mod community_appearance;
 mod anonymous;
 mod bot_interactions;
 mod admission;
+mod error_reports;
 mod bot_commands;
 mod bots;
 mod sync;
@@ -106,6 +107,7 @@ async fn run() -> Result<(), &'static str> {
         .route("/health/live", get(|| async { Json(json!({"status": "live"})) }))
         .route("/health/ready", get(readiness))
         .route("/v1/capabilities", get(capabilities))
+        .route("/v1/error-reports",post(error_reports::receive).layer(DefaultBodyLimit::max(256)))
         .route("/v1/anonymous-identities",post(anonymous::register))
         .route("/v1/reports",post(reports::operation))
         .route("/v1/reports/prepare",post(report_preparations::prepare))
@@ -217,6 +219,7 @@ async fn run() -> Result<(), &'static str> {
         loop {
             if blobs::maintain(&maintenance_config,true).await.is_err(){eprintln!("Blob maintenance will retry");}
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            error_reports::flush();
         }
     });
     println!("listening {address}");

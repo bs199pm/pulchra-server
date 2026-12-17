@@ -229,6 +229,9 @@ pub(crate) async fn apply_operation(config:&Config,headers:&HeaderMap,request:En
         if kind=="owner.transfer"{crate::ownership::transfer(&tx,&scope,&identity,&fixed(&payload[&0])?).await?;}
         if kind=="member.unban"{crate::removal::unban(&tx,&scope,&identity,payload).await?;}
         if kind=="member.remove"||kind=="channel.remove"{crate::removal::apply(&tx,&scope,&root,&identity,kind,payload).await?;}
+        if kind=="member.remove"{
+            crate::notifications::record(tx,&fixed(&payload[&0])?,&identity,&input.device,&operation,"community_removed").await?;
+        }
         if kind.starts_with("invite."){
             crate::invites::apply(&tx,&scope,&identity,&input.device,kind,payload).await?;
             if kind=="invite.decide" && payload.get(&3)==Some(&V::Bool(true)) {

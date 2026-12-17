@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 use tokio_postgres::{Client, NoTls, Transaction};
 
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_baseline.sql"),include_str!("../migrations/0002_call_started_at.sql"),include_str!("../migrations/0003_conversation_request_events.sql"),include_str!("../migrations/0004_join_request_notifications.sql"),include_str!("../migrations/0005_invite_artwork.sql"),include_str!("../migrations/0006_reset_profile_contributions.sql"),include_str!("../migrations/0007_voice_history.sql"),include_str!("../migrations/0008_dm_request_notifications.sql"),include_str!("../migrations/0009_public_post_copy.sql")];
+const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_baseline.sql"),include_str!("../migrations/0002_call_started_at.sql"),include_str!("../migrations/0003_conversation_request_events.sql"),include_str!("../migrations/0004_join_request_notifications.sql"),include_str!("../migrations/0005_invite_artwork.sql"),include_str!("../migrations/0006_reset_profile_contributions.sql"),include_str!("../migrations/0007_voice_history.sql"),include_str!("../migrations/0008_dm_request_notifications.sql"),include_str!("../migrations/0009_public_post_copy.sql"),include_str!("../migrations/0010_removal_notifications.sql")];
 type Result<T> = std::result::Result<T, &'static str>;
 
 pub(crate) struct Connection {
@@ -97,6 +97,7 @@ pub(crate) async fn migrate(config: &Config) -> Result<()> {
     validate_versions(&rows,config)?;
     for (index, migration) in MIGRATIONS.iter().enumerate().skip(rows.len()) {
         transaction.batch_execute(migration).await.map_err(|_| "schema migration failed")?;
+        if index+1==10 { backfill_removals(&transaction).await?; }
         transaction.execute("INSERT INTO service_schema VALUES ($1, $2, $3)", &[&((index+1) as i32), &schema_digest(migration), &config.network_id])
             .await.map_err(|_| "schema version write failed")?;
     }
@@ -170,4 +171,29 @@ pub(crate) async fn append(transaction: &Transaction<'_>, input: &ValidatedAppen
         .await.map_err(|_| "receipt write failed")?;
     // The caller must commit before exposing this receipt to a network client.
     Ok(Receipt { sequence, revision, epoch })
+}
+
+// Older releases recorded the signed removal and its target only in community history.
+async fn backfill_removals(tx:&Transaction<'_>)->Result<()> {
+    let mut after=0i64;
+    loop {
+        let rows=tx.query("SELECT a.ordinal,a.target,a.actor,r.device_id,a.operation_id,a.accepted_ms
+            FROM community_audit a JOIN operation_receipts r ON r.scope_id=a.scope_id
+              AND r.operation_id=a.operation_id AND r.identity_id=a.actor
+            JOIN events e ON e.scope_id=r.scope_id AND e.sequence=r.sequence
+            WHERE a.action='member.remove' AND a.ordinal>$1 AND e.record IS NOT NULL
+            ORDER BY a.ordinal LIMIT 128",&[&after]).await.map_err(|_|"removal history read failed")?;
+        if rows.is_empty(){return Ok(())}
+        for row in rows {
+            after=row.get(0);
+            let recipient=pulchra_server::security::parse_id("pid_",row.get(1)).map_err(|_|"invalid removal target")?.to_vec();
+            tx.execute("WITH next AS (
+                INSERT INTO notification_sequences VALUES($1,1) ON CONFLICT(identity_id)
+                DO UPDATE SET sequence=notification_sequences.sequence+1 RETURNING sequence)
+                INSERT INTO account_notifications SELECT $1,sequence,$2,$3,$4,'community_removed',$5 FROM next
+                WHERE EXISTS(SELECT 1 FROM accounts WHERE id=$1) ON CONFLICT DO NOTHING",
+                &[&recipient,&row.get::<_,Vec<u8>>(2),&row.get::<_,Vec<u8>>(3),&row.get::<_,Vec<u8>>(4),&row.get::<_,i64>(5)])
+                .await.map_err(|_|"removal notification backfill failed")?;
+        }
+    }
 }
