@@ -20,6 +20,7 @@ pub async fn record(tx:&Transaction<'_>,root:&Vec<u8>,scope:&Vec<u8>,actor:&Vec<
             let Some(V::Bytes(member))=p.get(&0) else{return Err(invalid())};
             (kind,identifier("pid_",member)?)
         }
+        "member.leave"=>(kind,identifier("pid_",actor)?),
         "role.reorder"=>(kind,"Roles".into()),
         "group.order"=>("category.reorder","Channel groups".into()),
         "group.put"|"group.remove"|"group.overwrite"=>{
@@ -73,7 +74,9 @@ pub async fn read(State(config):State<Arc<Config>>,headers:HeaderMap,Path(scope)
             }
         }
     }
-    let rows=tx.query("SELECT ordinal,operation_id,actor,action,target,accepted_ms FROM community_audit WHERE community=$1 AND ordinal<$2 AND ($3 OR scope_id=ANY($4)) ORDER BY ordinal DESC LIMIT 129",
+    let rows=tx.query("SELECT ordinal,operation_id,actor,action,
+        CASE WHEN action='member.leave' AND EXISTS(SELECT 1 FROM account_tombstones t WHERE t.identity_id=actor)
+             THEN 'Deleted account' ELSE target END,accepted_ms FROM community_audit WHERE community=$1 AND ordinal<$2 AND ($3 OR scope_id=ANY($4)) ORDER BY ordinal DESC LIMIT 129",
         &[&root,&page.before.unwrap_or(i64::MAX),&owner,&visible]).await.map_err(|_|unavailable())?;
     let mut items=Vec::new();
     for row in rows.iter().take(128){

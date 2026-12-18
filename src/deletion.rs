@@ -74,7 +74,21 @@ pub async fn account(State(config):State<Arc<Config>>,headers:HeaderMap,request:
     let root=PublicKey::new(&root.get::<_,Vec<u8>>(0),&root.get::<_,Vec<u8>>(1)).map_err(|_|unavailable())?;request.root_proof.verify(&root,&record)?;
     let revision:i64=tx.query_one("SELECT revision FROM account_control WHERE identity_id=$1 FOR UPDATE",&[&identity]).await.map_err(|_|unavailable())?.get(0);
     if revision!=expected{return Err(conflict());}
-    if tx.query_opt("SELECT scope_id FROM memberships WHERE identity_id=$1 LIMIT 1",&[&identity]).await.map_err(|_|unavailable())?.is_some(){return Err(Error(StatusCode::CONFLICT,"complete_signed_departures_first"));}
+    // Community peers need the signed leave event to advance their key epoch.
+    // Private chats and profile/post subscriptions have no community leave route.
+    let memberships=tx.query("SELECT s.id,s.kind,m.role FROM memberships m JOIN scopes s ON s.id=m.scope_id
+        WHERE m.identity_id=$1 ORDER BY s.id FOR UPDATE OF s",&[&identity]).await.map_err(|_|unavailable())?;
+    for membership in memberships {
+        let scope:Vec<u8>=membership.get(0);
+        let kind:String=membership.get(1);
+        if kind=="community" {return Err(Error(StatusCode::CONFLICT,"complete_signed_departures_first"));}
+        if kind=="group" && membership.get::<_,String>(2)=="owner" {
+            if let Some(target)=crate::departure::successor(&tx,&scope,&identity).await? {
+                crate::ownership::transfer(&tx,&scope,&identity,&target).await?;
+            }
+        }
+        crate::removal::remove_membership(&tx,&scope,&identity).await?;
+    }
     let next=revision.checked_add(1).ok_or_else(conflict)?;
     tx.execute("INSERT INTO account_tombstones VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",&[&identity,&op,&hash,&next,&record,&ed,&ml,&re,&rm]).await.map_err(|_|unavailable())?;
     tx.execute("UPDATE blobs SET state='deleted' WHERE state='uploading' AND owner_device IN(SELECT id FROM devices WHERE identity_id=$1)",&[&identity]).await.map_err(|_|unavailable())?;
