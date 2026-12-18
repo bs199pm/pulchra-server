@@ -164,6 +164,8 @@ pub async fn operate(State(config):State<Arc<Config>>,headers:HeaderMap,request:
     tx.execute("DELETE FROM media_calls WHERE scope_id=$1 AND retain_until<=$2", &[&scope,&now]).await.map_err(|_|unavailable())?;
     let prior=tx.query_opt("SELECT scope_id,kind FROM media_calls WHERE id=$1 FOR UPDATE", &[&call]).await.map_err(|_|unavailable())?;
     let existed=prior.is_some();
+    // A music source can create the shared voice session before any listener joins.
+    let mut started_voice = None;
     let k=if let Some(row)=prior {
         if row.get::<_,Vec<u8>>(0)!=scope { return Err(forbidden()); } kind(&row.get::<_,String>(1))?
     } else {
@@ -181,12 +183,15 @@ pub async fn operate(State(config):State<Arc<Config>>,headers:HeaderMap,request:
                 if count+2>MAX_CALLS_PER_SCOPE as i64{return Err(limited());}
                 let voice=digest(&[b"pulchra:music-voice-session:v1",&call]).to_vec();
                 tx.execute("INSERT INTO media_calls(id,scope_id,kind,generation,closed,retain_until) VALUES($1,$2,'call',1,false,$3)",&[&voice,&scope,&(expires+2)]).await.map_err(|_|unavailable())?;
+                started_voice = Some(voice.clone());
                 voice
             };
             let count=tx.execute("INSERT INTO music_streams(call_id,voice_call,source_device,installation_id)
                 SELECT $1,$2,device_id,installation_id FROM bot_installations WHERE scope_id=$3 AND identity_id=$4 AND device_id=$5 AND active",
                 &[&call,&voice,&root,&identity,&device]).await.map_err(|_|unavailable())?;
             if count!=1{return Err(forbidden());}
+        } else if k==Kind::Call {
+            started_voice = Some(call.clone());
         }
         k
     };
@@ -223,10 +228,10 @@ pub async fn operate(State(config):State<Arc<Config>>,headers:HeaderMap,request:
             let count:i64=tx.query_one("SELECT count(*) FROM media_call_devices WHERE call_id=$1", &[&call]).await.map_err(|_|unavailable())?.get(0);
             if count>=MAX_PARTICIPANTS as i64 {return Err(limited());}
             tx.execute("INSERT INTO media_call_devices VALUES($1,$2,$3,$4,$5,$6,$7)", &[&call,&device,&identity,&expires,&record,&ed,&ml]).await.map_err(|_|unavailable())?;
-            if count==0 && k==Kind::Call && scope!=root {
+            if let Some(voice) = started_voice.filter(|_| scope != root) {
                 tx.execute("INSERT INTO channel_voice_history(scope_id,call_id,starter,started_ms,ends_ms)
-                    VALUES ($1,$2,$3,(extract(epoch FROM clock_timestamp())*1000)::bigint,$4)
-                    ON CONFLICT (call_id) DO NOTHING", &[&scope,&call,&identity,&(expires*1000)]).await.map_err(|_|unavailable())?;
+                    SELECT scope_id,id,$2,started_at_unix_ms,$3 FROM media_calls WHERE id=$1",
+                    &[&voice,&identity,&(expires*1000)]).await.map_err(|_|unavailable())?;
             }
             if existed {next=bump(&tx,&call).await?;}
         },
