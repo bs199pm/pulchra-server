@@ -23,7 +23,7 @@ pub async fn register(State(config):State<Arc<Config>>,headers:HeaderMap,request
  let root=channels::lock(&tx,&scope,true).await?;channels::require_device(&tx,&scope,&root,&identity,&device,3).await?;
  let kind:String=tx.query_one("SELECT kind FROM scopes WHERE id=$1",&[&scope]).await.map_err(|_|unavailable())?.get(0);if kind!="community"&&kind!="profile"&&kind!="post"{return Err(forbidden());}
  let alias_device=alias.device.to_vec();let alias_identity=alias.identity.to_vec();
- if tx.query_opt("SELECT id FROM devices WHERE id=$1 UNION ALL SELECT id FROM accounts WHERE id=$2",&[&alias_device,&alias_identity]).await.map_err(|_|unavailable())?.is_some(){return Err(conflict());}
+ if tx.query_opt("SELECT id FROM devices WHERE id=$1 UNION ALL SELECT id FROM signing_identities WHERE id=$2",&[&alias_device,&alias_identity]).await.map_err(|_|unavailable())?.is_some(){return Err(conflict());}
  if let Some(row)=tx.query_opt("SELECT scope_id,object_id,author_id,certificate FROM anonymous_identities WHERE device_id=$1",&[&alias_device]).await.map_err(|_|unavailable())?{
   if row.get::<_,Vec<u8>>(0)!=scope||row.get::<_,Vec<u8>>(1)!=object||row.get::<_,Vec<u8>>(2)!=identity||row.get::<_,Vec<u8>>(3)!=*certificate{return Err(conflict());}
  }else{

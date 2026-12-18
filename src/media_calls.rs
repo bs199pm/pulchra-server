@@ -281,7 +281,7 @@ pub async fn read(State(config):State<Arc<Config>>,headers:HeaderMap,Path(call):
     reconcile(&tx,&call,&scope,&root,kind(&row.get::<_,String>(0))?,auth::now()?).await?;
     let state=tx.query_one("SELECT generation,closed FROM media_calls WHERE id=$1", &[&call]).await.map_err(|_|unavailable())?;
     let mut participants=Vec::new();
-    for row in tx.query("SELECT m.device_id,m.identity_id,m.expires_at,m.record,m.ed,m.ml,d.certificate,a.root_ed,a.root_ml FROM media_call_devices m JOIN devices d ON d.id=m.device_id JOIN accounts a ON a.id=m.identity_id WHERE m.call_id=$1 ORDER BY m.device_id", &[&call]).await.map_err(|_|unavailable())? {
+    for row in tx.query("SELECT m.device_id,m.identity_id,m.expires_at,m.record,m.ed,m.ml,d.certificate,a.root_ed,a.root_ml FROM media_call_devices m JOIN devices d ON d.id=m.device_id JOIN signing_identities a ON a.id=m.identity_id WHERE m.call_id=$1 ORDER BY m.device_id", &[&call]).await.map_err(|_|unavailable())? {
         participants.push(json!({"deviceId":named("pdev_",&row.get::<_,Vec<u8>>(0))?,"identityId":named("pid_",&row.get::<_,Vec<u8>>(1))?,"expiresAt":row.get::<_,i64>(2).to_string(),"record":STANDARD.encode(row.get::<_,Vec<u8>>(3)),"ed25519":STANDARD.encode(row.get::<_,Vec<u8>>(4)),"mlDsa65":STANDARD.encode(row.get::<_,Vec<u8>>(5)),"certificate":STANDARD.encode(row.get::<_,Vec<u8>>(6)),"rootEd":STANDARD.encode(row.get::<_,Vec<u8>>(7)),"rootMl":STANDARD.encode(row.get::<_,Vec<u8>>(8))}));
     }
     let closed:bool=state.get(1);

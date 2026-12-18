@@ -301,7 +301,7 @@ async fn authenticated_envelope(tx:&Transaction<'_>,row:&tokio_postgres::Row)->R
     let V::Array(record)=decode(&row.get::<_,Vec<u8>>(0),DecodeLimits::bounded(65536)).map_err(|_|unavailable())? else{return Err(unavailable())};
     let identity=fixed(&record[5])?;let device=fixed(&record[6])?;
     // Historical signatures remain verifiable when their author is offline or revoked.
-    let cert=tx.query_one("SELECT a.root_ed,a.root_ml,d.certificate FROM devices d JOIN accounts a ON a.id=d.identity_id WHERE d.id=$1 AND a.id=$2",&[&device,&identity]).await.map_err(|_|unavailable())?;
+    let cert=tx.query_one("SELECT a.root_ed,a.root_ml,d.certificate FROM devices d JOIN signing_identities a ON a.id=d.identity_id WHERE d.id=$1 AND a.id=$2",&[&device,&identity]).await.map_err(|_|unavailable())?;
     result["rootEd"]=json!(STANDARD.encode(cert.get::<_,Vec<u8>>(0)));result["rootMl"]=json!(STANDARD.encode(cert.get::<_,Vec<u8>>(1)));result["certificate"]=json!(STANDARD.encode(cert.get::<_,Vec<u8>>(2)));Ok(result)
 }
 fn delivery_package(value:&V)->Result<(),Error>{

@@ -54,12 +54,12 @@ pub async fn account(State(config):State<Arc<Config>>,headers:HeaderMap,request:
     let re=auth::bytes(&request.root_proof.ed25519,Some(64))?;let rm=auth::bytes(&request.root_proof.ml_dsa65,Some(3309))?;
     let V::Array(v)=decode(&record,DecodeLimits::bounded(16384)).map_err(|_|auth::invalid())? else{return Err(auth::invalid());};
     if v.len()!=9||v[0]!=V::Text("pulchra:server-account:v1".into())||v[1]!=V::Unsigned(1)||v[2]!=V::Bytes(auth::network(&config).to_vec())||v[3]!=V::Text(config.public_origin.clone())||v[7]!=V::Text("account.delete".into()){return Err(auth::invalid());}
-    let op=fixed(&v[4])?;let identity=fixed(&v[5])?;let device=fixed(&v[6])?;let expected=counter(&v[8])?;
+    fixed(&v[4])?;let identity=fixed(&v[5])?;let device=fixed(&v[6])?;let expected=counter(&v[8])?;
     let hash=digest(&[&record,&ed,&ml,&re,&rm]).to_vec();
     let mut connection=storage::connect_ready(&config).await.map_err(|_|unavailable())?;let tx=connection.client.transaction().await.map_err(|_|unavailable())?;
     // Account lock precedes authority checks, fencing concurrent enrollment,
     // admission and approved-device mutations that share-lock the active account.
-    let root=tx.query_opt("SELECT root_ed,root_ml FROM accounts WHERE id=$1 FOR UPDATE",&[&identity]).await.map_err(|_|unavailable())?.ok_or_else(auth::unauthorized)?;
+    let root=tx.query_opt("SELECT root_ed,root_ml FROM signing_identities WHERE id=$1 FOR UPDATE",&[&identity]).await.map_err(|_|unavailable())?.ok_or_else(auth::unauthorized)?;
     let response=|revision:i64|json!({"identityId":human_id("pid_",&identity.as_slice().try_into().expect("validated ID")),"revision":revision.to_string(),"status":"deleted"});
     if let Some(prior)=tx.query_opt("SELECT request_digest,revision FROM account_tombstones WHERE identity_id=$1",&[&identity]).await.map_err(|_|unavailable())?{
         // Exact already-signed request can recover only its own acknowledgment;
@@ -90,17 +90,14 @@ pub async fn account(State(config):State<Arc<Config>>,headers:HeaderMap,request:
         crate::removal::remove_membership(&tx,&scope,&identity).await?;
     }
     let next=revision.checked_add(1).ok_or_else(conflict)?;
-    tx.execute("INSERT INTO account_tombstones VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",&[&identity,&op,&hash,&next,&record,&ed,&ml,&re,&rm]).await.map_err(|_|unavailable())?;
+    tx.execute("INSERT INTO account_tombstones(identity_id,request_digest,revision) VALUES($1,$2,$3)",&[&identity,&hash,&next]).await.map_err(|_|unavailable())?;
     tx.execute("UPDATE blobs SET state='deleted' WHERE state='uploading' AND owner_device IN(SELECT id FROM devices WHERE identity_id=$1)",&[&identity]).await.map_err(|_|unavailable())?;
     tx.execute("DELETE FROM social_edges WHERE actor=$1 OR target=$1",&[&identity]).await.map_err(|_|unavailable())?;
     tx.execute("DELETE FROM social_policies WHERE identity_id=$1",&[&identity]).await.map_err(|_|unavailable())?;
     tx.execute("DELETE FROM read_states WHERE identity_id=$1",&[&identity]).await.map_err(|_|unavailable())?;
     tx.execute("DELETE FROM account_notifications WHERE recipient=$1 OR actor=$1",&[&identity]).await.map_err(|_|unavailable())?;
     tx.execute("DELETE FROM notification_sequences WHERE identity_id=$1",&[&identity]).await.map_err(|_|unavailable())?;
-    tx.execute("DELETE FROM profiles WHERE identity_id=$1",&[&identity]).await.map_err(|_|unavailable())?;
-    tx.execute("UPDATE accounts SET active=false WHERE id=$1",&[&identity]).await.map_err(|_|unavailable())?;
     tx.execute("UPDATE devices SET active=false WHERE identity_id=$1",&[&identity]).await.map_err(|_|unavailable())?;
-    tx.execute("UPDATE account_control SET revision=$2 WHERE identity_id=$1",&[&identity,&next]).await.map_err(|_|unavailable())?;
     for table in ["remote_sessions","recipient_packages","object_grants","history_requests"] {
         tx.execute(&format!("DELETE FROM {table} WHERE device_id IN(SELECT id FROM devices WHERE identity_id=$1)"),&[&identity]).await.map_err(|_|unavailable())?;
     }
@@ -108,5 +105,6 @@ pub async fn account(State(config):State<Arc<Config>>,headers:HeaderMap,request:
     tx.execute("DELETE FROM prekey_offers WHERE owner_device IN(SELECT id FROM devices WHERE identity_id=$1) OR recipient_device IN(SELECT id FROM devices WHERE identity_id=$1)",&[&identity]).await.map_err(|_|unavailable())?;
     tx.execute("DELETE FROM join_requests WHERE identity_id=$1",&[&identity]).await.map_err(|_|unavailable())?;
     tx.execute("UPDATE invitations SET revoked=true WHERE issuer=$1",&[&identity]).await.map_err(|_|unavailable())?;
+    tx.query_one("SELECT erase_registration($1)",&[&identity]).await.map_err(|_|unavailable())?;
     tx.commit().await.map_err(|_|unavailable())?;Ok((StatusCode::CREATED,Json(response(next))))
 }

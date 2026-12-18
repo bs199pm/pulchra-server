@@ -9,6 +9,10 @@ autoexamples = false
 autotests = false
 autobenches = false
 
+# Bump when the public server protocol requires a new client SDK.
+[package.metadata.pulchra]
+wire-version = 1
+
 [features]
 media-timings = []
 

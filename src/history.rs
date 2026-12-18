@@ -49,7 +49,7 @@ pub async fn queue_scope(tx:&Transaction<'_>,scope:&Vec<u8>)->Result<(),Error>{
 }
 pub(crate) async fn public_credentials(tx:&Transaction<'_>,record:&[u8])->Result<Value,Error>{
  let (_,_,device)=source_parts(record)?;
- let authority=tx.query_one("SELECT d.certificate,a.root_ed,a.root_ml FROM devices d JOIN accounts a ON a.id=d.identity_id WHERE d.id=$1 UNION ALL SELECT certificate,root_ed,root_ml FROM anonymous_identities WHERE device_id=$1",&[&device]).await.map_err(|_|unavailable())?;
+ let authority=tx.query_one("SELECT d.certificate,a.root_ed,a.root_ml FROM devices d JOIN signing_identities a ON a.id=d.identity_id WHERE d.id=$1 UNION ALL SELECT certificate,root_ed,root_ml FROM anonymous_identities WHERE device_id=$1",&[&device]).await.map_err(|_|unavailable())?;
  Ok(json!({"certificate":STANDARD.encode(authority.get::<_,Vec<u8>>(0)),"rootEd":STANDARD.encode(authority.get::<_,Vec<u8>>(1)),"rootMl":STANDARD.encode(authority.get::<_,Vec<u8>>(2))}))
 }
 pub(crate) async fn envelope(tx:&Transaction<'_>,row:&Row)->Result<Value,Error>{

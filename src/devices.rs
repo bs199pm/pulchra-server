@@ -59,7 +59,7 @@ pub async fn revoke(State(config):State<Arc<Config>>,headers:HeaderMap,request:R
     // revoke records, and the new-device possession proof for authorize records.
     tx.execute("INSERT INTO device_events VALUES($1,$2,$3,$4,$5,$6,$7,$5,$8,$9,$10)",&[&identity,&next,&operation,&request_digest,&record,&ed,&ml,&root_ed,&root_ml,&target]).await.map_err(|_|unavailable())?;
     if !tx.query_one("SELECT EXISTS(SELECT 1 FROM devices WHERE identity_id=$1 AND active)",&[&identity]).await.map_err(|_|unavailable())?.get::<_,bool>(0){
-        tx.execute("UPDATE accounts SET active=false WHERE id=$1",&[&identity]).await.map_err(|_|unavailable())?;
+        tx.execute("UPDATE account_registrations SET active=false WHERE id=$1",&[&identity]).await.map_err(|_|unavailable())?;
     }
     tx.commit().await.map_err(|_|unavailable())?;
     Ok((StatusCode::CREATED,Json(result(next))))

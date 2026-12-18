@@ -107,7 +107,7 @@ pub async fn facts(State(config):State<Arc<Config>>,headers:HeaderMap,Path(id):P
             JOIN scopes s ON s.id=i.scope_id WHERE s.parent_id=$1 AND NOT s.deleted AND i.ordinal>$2
             AND ($4::bytea IS NULL OR i.scope_id=$4) AND day>=date '1970-01-01'+$3::bigint::integer ORDER BY i.ordinal LIMIT 129",128),
         "reports"=>("SELECT i.ordinal,i.scope_id,i.record,i.ed_signature,i.ml_signature,d.certificate,a.root_ed,a.root_ml FROM insights_intervals i
-            JOIN scopes s ON s.id=i.scope_id JOIN devices d ON d.id=i.device JOIN accounts a ON a.id=d.identity_id
+            JOIN scopes s ON s.id=i.scope_id JOIN devices d ON d.id=i.device JOIN signing_identities a ON a.id=d.identity_id
             WHERE s.parent_id=$1 AND NOT s.deleted AND i.ordinal>$2 AND ($4::bytea IS NULL OR i.scope_id=$4) AND day>=$3 ORDER BY i.ordinal LIMIT 5",4),
         _=>return Err(invalid())
     };

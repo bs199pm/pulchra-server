@@ -107,7 +107,11 @@ pub(crate) async fn enroll(State(config):State<Arc<Config>>,request:Result<Json<
     request.device_proof.verify(&validated.signing,&input)?;
     let identity=validated.identity.to_vec();let device=validated.device.to_vec();
     lock_username(&tx,username).await?;
-    let inserted=tx.execute("INSERT INTO accounts(id,root_ed,root_ml,registered_at_unix_ms,username) VALUES($1,$2,$3,(extract(epoch from clock_timestamp())*1000)::bigint,$4) ON CONFLICT(id) DO NOTHING",&[&identity,&root.ed(),&root.ml(),username])
+    let inserted=tx.execute("WITH fresh AS (
+        INSERT INTO signing_identities(id,root_ed,root_ml) VALUES($1,$2,$3)
+        ON CONFLICT(id) DO NOTHING RETURNING id)
+        INSERT INTO account_registrations(id,registered_at_unix_ms,username)
+        SELECT id,(extract(epoch from clock_timestamp())*1000)::bigint,$4 FROM fresh",&[&identity,&root.ed(),&root.ml(),username])
         .await.map_err(|e|if e.code()==Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION){Error(StatusCode::CONFLICT,"username_taken")}else{unavailable()})?;
     if inserted!=1 {
         // A lost response can be retried only by the same active certified device and name.
