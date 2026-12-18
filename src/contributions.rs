@@ -9,8 +9,10 @@ use tokio_postgres::Transaction;
 // A later authorization or validation failure rolls back the counter as well.
 pub async fn record(tx:&Transaction<'_>, scope:&Vec<u8>, root:&Vec<u8>, actor:&Vec<u8>,
                     kind:&str, payload:&BTreeMap<u64,V>, anonymous:bool)->Result<(),Error>{
-    let row=tx.query_one("SELECT kind, anonymous_only FROM scopes WHERE id=$1",
-        &[scope]).await.map_err(|_|unavailable())?;
+    let row=tx.query_one("SELECT kind, anonymous_only, EXISTS(SELECT 1 FROM bot_identities WHERE identity_id=$2)
+        FROM scopes WHERE id=$1",
+        &[scope,actor]).await.map_err(|_|unavailable())?;
+    if row.get::<_,bool>(2){return Ok(())}
     let family:String=row.get(0);
     let category=match kind {
         "message.append" if family=="post"=>"posts",
@@ -38,10 +40,9 @@ pub async fn record(tx:&Transaction<'_>, scope:&Vec<u8>, root:&Vec<u8>, actor:&V
         tx.execute("INSERT INTO insights_interactions(scope_id,day,actor,messages,reactions)
             SELECT $1,(CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::date,$2,$3,$4
             WHERE NOT EXISTS(SELECT 1 FROM report_cases WHERE discussion_scope_id=$1)
-            AND NOT EXISTS(SELECT 1 FROM bot_identities WHERE scope_id=$5 AND identity_id=$6)
             ON CONFLICT(scope_id,day,actor) DO UPDATE SET messages=insights_interactions.messages+EXCLUDED.messages,
                 reactions=insights_interactions.reactions+EXCLUDED.reactions",
-            &[scope,&person,&i64::from(category=="messages"),&i64::from(category=="reactions"),root,actor]).await.map_err(|_|unavailable())?;
+            &[scope,&person,&i64::from(category=="messages"),&i64::from(category=="reactions")]).await.map_err(|_|unavailable())?;
     }
     if !row.get::<_,bool>(1) {
         tx.execute("INSERT INTO profile_contributions(identity_id,community_id,category,amount) VALUES ($1,$2,$3,1)
@@ -60,14 +61,14 @@ pub async fn read(State(config):State<Arc<Config>>,headers:HeaderMap,Path(id):Pa
     if !own {
         social::pair_lock(&tx,&viewer,&identity,false).await?;
         if social::blocked(&tx,&viewer,&identity).await? || tx.query_opt("SELECT 1 FROM profiles p JOIN accounts a ON a.id=p.identity_id
-            WHERE p.identity_id=$1 AND p.kind='profile.publish' AND p.listed AND a.active FOR SHARE OF p,a",
+            WHERE p.identity_id=$1 AND p.kind='profile.publish' AND p.listed AND a.active AND NOT EXISTS(SELECT 1 FROM bot_identities WHERE identity_id=$1) FOR SHARE OF p,a",
             &[&identity]).await.map_err(|_|unavailable())?.is_none(){return Err(Error(StatusCode::NOT_FOUND,"profile_unavailable"))}
     }
     let rows=tx.query("SELECT CASE WHEN $2 AND m.identity_id IS NOT NULL AND NOT s.deleted THEN c.community_id ELSE ''::bytea END AS bucket,
         c.category, sum(c.amount)::bigint FROM profile_contributions c
         LEFT JOIN memberships m ON m.scope_id=c.community_id AND m.identity_id=c.identity_id
         LEFT JOIN scopes s ON s.id=c.community_id
-        WHERE c.identity_id=$1 GROUP BY bucket,c.category ORDER BY bucket,c.category",
+        WHERE c.identity_id=$1 AND NOT EXISTS(SELECT 1 FROM bot_identities WHERE identity_id=$1) GROUP BY bucket,c.category ORDER BY bucket,c.category",
         &[&identity,&own]).await.map_err(|_|unavailable())?;
     let mut groups=BTreeMap::new();
     for row in rows{

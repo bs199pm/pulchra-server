@@ -26,6 +26,7 @@ pub async fn kind_gate(tx:&Transaction<'_>,scope:&Vec<u8>,operation:&str)->Resul
     if kind=="community"{if operation.starts_with("dm."){return Err(invalid());}}else if operation.starts_with("role.")||operation.starts_with("invite.")||operation.starts_with("channel.")||matches!(operation,"member.admit"|"bot.admit"|"conversation.create"){return Err(invalid());}Ok(())
 }
 pub async fn invite(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>,target:&Vec<u8>)->Result<(),Error>{
+    crate::bots::require_people(tx,actor,target).await?;
     social::policy_lock(tx,target,false).await?;social::pair_lock(tx,actor,target,false).await?;
     if social::blocked(tx,actor,target).await?{return Err(forbidden());}
     let permission=tx.query_opt("SELECT dm_permission FROM social_policies WHERE identity_id=$1",&[target]).await.map_err(|_|unavailable())?.map(|r|r.get::<_,i16>(0)).unwrap_or(0);

@@ -267,6 +267,12 @@ pub async fn redeem(tx:&Transaction<'_>,input:&mut ValidatedAppend,token:&str,p:
     let automatic=allowed(tx,scope,&verifier).await?;
     if tx.query_opt("SELECT identity_id FROM memberships WHERE scope_id=$1 AND identity_id=$2",&[scope,&input.identity]).await.map_err(|_|unavailable())?.is_some(){return Err(conflict());}
     if !automatic || p.contains_key(&1){
+        // A signed request for bot permissions identifies the account before review.
+        // Membership and installation still require approval.
+        if p.contains_key(&1){
+            tx.execute("INSERT INTO bot_identities(scope_id,identity_id) VALUES($1,$2) ON CONFLICT DO NOTHING",
+                &[scope,&input.identity]).await.map_err(|_|unavailable())?;
+        }
         tx.execute("INSERT INTO join_requests VALUES($1,$2,$3,$4,$5,$6,$7,$8,'pending')",&[scope,&verifier,&input.identity,&input.device,&input.operation,&input.record,&input.ed,&input.ml]).await.map_err(|_|unavailable())?;
         let owner:Vec<u8>=row.get(4);
         crate::notifications::record(tx,&owner,&input.identity,&input.device,&input.operation,"community_join_request").await?;

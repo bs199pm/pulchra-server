@@ -17,6 +17,7 @@ async fn eligible(tx:&Transaction<'_>,scope:&Vec<u8>,sender:&Vec<u8>,sender_devi
  for (identity,device) in [(sender,sender_device),(recipient,recipient_device)]{
   if tx.query_opt("SELECT d.id FROM devices d JOIN accounts a ON a.id=d.identity_id WHERE d.id=$1 AND d.identity_id=$2 AND d.active AND a.active",&[device,identity]).await.map_err(|_|unavailable())?.is_none(){return Err(denied())}
  }
+ crate::bots::require_people(tx,sender,recipient).await?;
  crate::social::policy_lock(tx,recipient,false).await?;crate::social::pair_lock(tx,sender,recipient,false).await?;
  if crate::social::blocked(tx,sender,recipient).await?{return Err(denied())}
  let permission=tx.query_opt("SELECT dm_permission FROM social_policies WHERE identity_id=$1",&[recipient]).await.map_err(|_|unavailable())?.map(|r|r.get::<_,i16>(0)).unwrap_or(0);

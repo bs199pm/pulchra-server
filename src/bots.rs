@@ -1,6 +1,18 @@
 use crate::{auth::{self,Error,invalid,unavailable},config::Config,storage,channels,permissions,conversations::{fields,fixed,counter,forbidden,conflict}};
 use pulchra_server::{wire::CborValue as V,security::{parse_id,human_id,digest}};use std::{collections::BTreeMap,sync::Arc};use tokio_postgres::Transaction;
 use axum::{Json,extract::{State,Path},http::HeaderMap};use serde_json::{Value,json};
+// Admission identifies a bot even when its installation is later disabled.
+pub async fn is_bot(tx:&Transaction<'_>, identity:&Vec<u8>)->Result<bool,Error>{
+    tx.query_one("SELECT EXISTS(SELECT 1 FROM bot_identities WHERE identity_id=$1)", &[identity])
+        .await.map(|row|row.get(0)).map_err(|_|unavailable())
+}
+
+pub async fn require_people(tx:&Transaction<'_>, a:&Vec<u8>, b:&Vec<u8>)->Result<(),Error>{
+    if tx.query_opt("SELECT 1 FROM bot_identities WHERE identity_id IN ($1,$2) LIMIT 1", &[a,b])
+        .await.map_err(|_|unavailable())?.is_some(){return Err(forbidden())}
+    Ok(())
+}
+
 pub fn validate(kind:&str,p:&BTreeMap<u64,V>)->Result<(),Error>{if kind=="bot.propose"{fields(p,6)?;fixed(&p[&0])?;fixed(&p[&1])?;fixed(&p[&2])?;let mask=counter(&p[&3])?;if mask&!permissions::ALL!=0||mask&1==0||!matches!(p[&4],V::Bool(_)){return Err(invalid());}counter(&p[&5])?;}else{fields(p,2)?;fixed(&p[&0])?;fixed(&p[&1])?;}Ok(())}
 pub async fn content_gate(tx:&Transaction<'_>,root:&Vec<u8>,identity:&Vec<u8>,device:Option<&Vec<u8>>,needed:i64)->Result<(),Error>{
  let row=tx.query_opt("SELECT i.device_id,i.active,i.permissions,i.member_content FROM bot_identities b LEFT JOIN bot_installations i ON i.scope_id=b.scope_id AND i.identity_id=b.identity_id WHERE b.scope_id=$1 AND b.identity_id=$2",&[root,identity]).await.map_err(|_|unavailable())?;let Some(row)=row else{return Ok(());};let installed:Option<Vec<u8>>=row.get(0);let Some(installed)=installed else{return Err(forbidden());};if !row.get::<_,bool>(1)||!row.get::<_,bool>(3)||row.get::<_,i64>(2)&(needed|1)!=(needed|1)||device.is_some_and(|d|d!=&installed){return Err(forbidden());}Ok(())

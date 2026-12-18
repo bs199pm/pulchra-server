@@ -10,7 +10,7 @@ pub fn validate(kind:&str,p:&BTreeMap<u64,V>)->Result<(),Error>{match kind{
  "profile-chat.join"=>fields(p,0)?,_=>return Err(invalid()),}Ok(())}
 pub async fn create(tx:&Transaction<'_>,scope:&Vec<u8>,p:&BTreeMap<u64,V>)->Result<(),Error>{let permission=counter(&p[&1])? as i16;tx.execute("UPDATE scopes SET kind='profile',chat_permission=$2 WHERE id=$1",&[scope,&permission]).await.map_err(|e|if e.code()==Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION){conflict()}else{unavailable()})?;Ok(())}
 pub async fn access(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>,needed:i64)->Result<(),Error>{
- let row=tx.query_one("SELECT owner_identity,chat_permission FROM scopes WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?;let owner:Vec<u8>=row.get(0);if &owner==actor{return Ok(());}social::pair_lock(tx,actor,&owner,false).await?;if social::blocked(tx,actor,&owner).await?{return Err(forbidden());}
+ let row=tx.query_one("SELECT owner_identity,chat_permission FROM scopes WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?;let owner:Vec<u8>=row.get(0);if &owner==actor{return Ok(());}social::pair_lock(tx,actor,&owner,false).await?;if crate::bots::is_bot(tx,&owner).await? || social::blocked(tx,actor,&owner).await?{return Err(forbidden());}
  if needed&2!=0{let policy:i16=row.get(1);if policy==2||(policy==1&&tx.query_opt("SELECT actor FROM social_edges WHERE actor=$1 AND target=$2 AND kind='follow' AND state='active'",&[actor,&owner]).await.map_err(|_|unavailable())?.is_none()){return Err(forbidden());}}Ok(())
 }
 pub async fn join(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>)->Result<(),Error>{access(tx,scope,actor,1).await?;
