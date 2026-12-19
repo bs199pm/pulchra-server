@@ -1,6 +1,7 @@
 """Build the offline current-user Windows installer from the qualified server executable."""
 import argparse
 import hashlib
+import json
 import os
 import re
 from pathlib import Path
@@ -105,6 +106,9 @@ def build(binary, version, expected_hash):
         with (app/'pulchra-server.exe').open('rb') as f:
             if hashlib.file_digest(f, 'sha256').hexdigest() != expected_hash:
                 raise ValueError('Server binary differs from the qualification pin')
+        (app/'provenance.json').write_text(json.dumps({
+            'version': version, 'executableSha256': expected_hash,
+        }) + '\n', encoding='utf-8')
         for name in ('LICENSE-MIT', 'LICENSE-APACHE'):
             shutil.copyfile(ROOT/name, app/name)
         shutil.copyfile(ROOT/'packaging/local-server.ps1', app/'local-server.ps1')

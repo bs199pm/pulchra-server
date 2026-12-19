@@ -250,12 +250,31 @@ async fn blob_probe(config:&Config)->bool {
     result.is_ok()&&removed.is_ok()
 }
 
-async fn capabilities(State(config): State<Arc<Config>>) -> Json<Value> {
-    Json(json!({
+// The package release is assigned after the server executable is qualified.
+fn release_version() -> Option<String> {
+    let manifest = std::env::current_exe().ok()?.with_file_name("provenance.json");
+    let bytes = std::fs::read(manifest).ok()?;
+    let metadata: Value = serde_json::from_slice(&bytes).ok()?;
+    let version = metadata.get("version")?.as_str()?;
+    let mut parts = version.split('.');
+    for _ in 0..3 {
+        let part = parts.next()?;
+        if part.is_empty() || part.len() > 10 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    parts.next().is_none().then(|| version.to_owned())
+}
+
+async fn capabilities(State(config): State<Arc<Config>>) -> impl axum::response::IntoResponse {
+    static RELEASE: std::sync::LazyLock<String> = std::sync::LazyLock::new(||
+        release_version().unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned()));
+    // Older hosts strictly validate the JSON fields and the wire version.
+    ([("pulchra-server-version", RELEASE.as_str())], Json(json!({
         "version": 1, "networkId": config.network_id, "origin": config.public_origin,
         "callControl": {"version":1,"maxDevices":16,"maxRetainedCallsPerScope":8,"leaseSeconds":30,"maxLiveReceipts":64,"keyDistributionAvailable":true,"mediaTransportAvailable":config.media.is_some()},
         "operations": ["account.register","session.create","session.inspect","call.control","call.read","call.keys.publish","call.key.read","conversation.create","member.admit","key-package.read","prekey.publish","prekey.read","prekeys.list","message.append","events.read","events.watch","signals.watch","inbox.watch","role.put","role.reorder","role.delete","role.assign","role.unassign","role.protected","channel.create","channel.grant","channel.overwrite","channels.list","channels.list-permissions","read-state.head","invite.policy","invite.create","invite.revoke","invite.remove","invite.redeem","invite.decide","join-requests.list","member.remove","member.unban","channel.remove","devices.list","device.revoke","key.grant","key.provision","key-grants.read","history-work.list","history-work.advance","owner.transfer","bot.admit"], "maxRequestBytes": 1024 * 1024, "maxPageSize": 100
-    }))
+    })))
 }
 
 async fn shutdown() {
