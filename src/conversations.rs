@@ -258,7 +258,7 @@ pub(crate) async fn apply_operation(config:&Config,headers:&HeaderMap,request:En
             if kind=="dm.invite"{crate::direct::invite(&tx,&scope,&identity,&recipient_identity).await?;}
             let inserted=tx.execute("INSERT INTO memberships(scope_id,identity_id,role) SELECT id,$2,CASE WHEN owner_identity=$2 THEN 'owner' ELSE 'member' END FROM scopes WHERE id=$1 ON CONFLICT DO NOTHING",&[&scope,&recipient_identity]).await.map_err(|_|unavailable())?;
             if inserted!=1 { return Err(conflict()); }
-            if kind=="dm.invite"{crate::notifications::record(&tx,&recipient_identity,&identity,&input.device,&operation,"dm_request").await?;tx.execute("UPDATE memberships SET accepted=false WHERE scope_id=$1 AND identity_id=$2",&[&scope,&recipient_identity]).await.map_err(|_|unavailable())?;}
+            if kind=="dm.invite"{crate::notifications::record(&tx,&recipient_identity,&identity,&input.device,&operation,"dm_request").await?;crate::direct::admit(&tx,&scope,&recipient_identity,receipt.sequence,payload.get(&3)).await?;}
             if kind=="bot.admit"{tx.execute("INSERT INTO bot_identities VALUES($1,$2) ON CONFLICT DO NOTHING",&[&scope,&recipient_identity]).await.map_err(|_|unavailable())?;}
             crate::history::queue_identity(&tx,&recipient_identity).await?;
         }
@@ -338,12 +338,23 @@ pub(crate) async fn events(State(config):State<Arc<Config>>,headers:HeaderMap,Pa
     let head:i64=state.get(0);let floor:i64=state.get(1);
     if after<floor||after>head {return Err(Error(StatusCode::GONE,"resync_required"));}
     let rows=tx.query("SELECT e.sequence,e.record,e.ed_signature,e.ml_signature,e.redacted_by,e.original_digest,t.record,t.ed_signature,t.ml_signature,e.accepted_at_ms,h.object_id FROM events e LEFT JOIN hidden_content_sequences h ON h.scope_id=e.scope_id AND h.sequence=e.sequence LEFT JOIN events t ON t.scope_id=e.scope_id AND t.sequence=e.redacted_by WHERE e.scope_id=$1 AND e.sequence>$2 AND e.sequence<=$3 ORDER BY e.sequence LIMIT $4",&[&scope,&after,&head,&i64::from(page.limit)]).await.map_err(|_|unavailable())?;
+    let start=crate::direct::history_start(&tx,&scope,&actor.identity.to_vec()).await?;
     let mut next=after;let mut events=Vec::with_capacity(rows.len());
     for row in rows {
         let sequence:i64=row.get(0);
         // Never advance through an unexplained storage gap.
         if sequence!=next+1{return Err(Error(StatusCode::GONE,"resync_required"));}
         next=sequence;
+        if start>0 {
+            let visible=match row.get::<_,Option<Vec<u8>>>(1) {
+                Some(record)=>crate::direct::visible_event(&tx,&scope,start,sequence,&record).await?,
+                None=>sequence>=start && crate::direct::visible_event(&tx,&scope,start,sequence,&row.get::<_,Vec<u8>>(6)).await?,
+            };
+            if !visible{
+                events.push(json!({"sequence":sequence.to_string(),"withheld":null,"dmHistory":true}));
+                continue
+            }
+        }
         if let Some(object)=row.get::<_,Option<Vec<u8>>>(10).filter(|_|row.get::<_,Option<i64>>(4).is_none()){
             let record:Vec<u8>=row.get(1);
             let object:[u8;32]=object.try_into().map_err(|_|unavailable())?;

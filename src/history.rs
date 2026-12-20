@@ -33,7 +33,8 @@ pub async fn eligible(tx:&Transaction<'_>,scope:&Vec<u8>,root:&Vec<u8>,identity:
 pub async fn apply(tx:&Transaction<'_>,scope:&Vec<u8>,root:&Vec<u8>,kind:&str,p:&BTreeMap<u64,V>,sequence:i64,epoch:i64)->Result<(),Error>{
     let identity=fixed(&p[&0])?;let device=fixed(&p[&1])?;eligible(tx,scope,root,&identity,&device).await?;
     if kind=="key.grant"{
-        let source_sequence=counter(&p[&2])?;let (_,source_epoch)=source(tx,scope,source_sequence).await?;
+        let source_sequence=counter(&p[&2])?;let (source,source_epoch)=source(tx,scope,source_sequence).await?;
+        if !crate::direct::visible_event(tx,scope,crate::direct::history_start(tx,scope,&identity).await?,source_sequence,&source.get::<_,Vec<u8>>(0)).await?{return Err(forbidden())}
         if tx.execute("INSERT INTO object_grants VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",&[scope,&source_sequence,&device,&sequence,&source_epoch]).await.map_err(|_|unavailable())?!=1{return Err(conflict());}
     }else if tx.execute("INSERT INTO recipient_packages VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",&[scope,&device,&sequence,&epoch]).await.map_err(|_|unavailable())?!=1{return Err(conflict());}
     if kind=="key.provision" && scope!=root {
@@ -64,6 +65,7 @@ pub async fn fetch(State(config):State<Arc<Config>>,headers:HeaderMap,Path((scop
     let actor=auth::authenticate(&tx,&config,&headers).await?;let root=channels::lock(&tx,&scope,false).await?;
     channels::require_device(&tx,&scope,&root,&actor.identity.to_vec(),&actor.device.to_vec(),1).await?;
     let (source,epoch)=source(&tx,&scope,n).await?;
+    if !crate::direct::visible_event(&tx,&scope,crate::direct::history_start(&tx,&scope,&actor.identity.to_vec()).await?,n,&source.get::<_,Vec<u8>>(0)).await?{return Err(forbidden())}
     let grant=tx.query_opt("SELECT e.record,e.ed_signature,e.ml_signature FROM object_grants g JOIN events e ON e.scope_id=g.scope_id AND e.sequence=g.grant_sequence WHERE g.scope_id=$1 AND g.source_sequence=$2 AND g.device_id=$3",&[&scope,&n,&actor.device.to_vec()]).await.map_err(|_|unavailable())?;
     let (status,result)=match grant{Some(grant)=>(StatusCode::OK,json!({"status":"available","sourceSequence":n.to_string(),"sourceEpoch":epoch.to_string(),"source":envelope(&tx,&source).await?,"grant":envelope(&tx,&grant).await?})),None=>(StatusCode::ACCEPTED,json!({"status":"pending_client_grant","sourceSequence":n.to_string(),"sourceEpoch":epoch.to_string()}))};
     tx.commit().await.map_err(|_|unavailable())?;Ok((status,Json(result)))
@@ -98,7 +100,9 @@ pub async fn advance(State(config):State<Arc<Config>>,headers:HeaderMap,Path(sco
     if through>head||through.saturating_sub(previous)>100{return Err(invalid());}
     let rows=tx.query("SELECT e.sequence,CASE WHEN h.object_id IS NULL THEN e.record END FROM events e LEFT JOIN hidden_content_sequences h ON h.scope_id=e.scope_id AND h.sequence=e.sequence WHERE e.scope_id=$1 AND e.sequence>$2 AND e.sequence<=$3 ORDER BY e.sequence LIMIT 100",&[&scope,&previous,&through]).await.map_err(|_|unavailable())?;
     let existing:HashSet<i64>=tx.query("SELECT source_sequence FROM object_grants WHERE scope_id=$1 AND device_id=$2 AND source_sequence>$3 AND source_sequence<=$4",&[&scope,&device,&previous,&through]).await.map_err(|_|unavailable())?.into_iter().map(|r|r.get(0)).collect();
+    let start=crate::direct::history_start(&tx,&scope,&identity).await?;
     let mut cursor=previous;for row in rows{let sequence:i64=row.get(0);if sequence!=cursor+1{return Err(Error(StatusCode::GONE,"resync_required"));}cursor=sequence;let Some(record)=row.get::<_,Option<Vec<u8>>>(1) else{continue;};let (kind,_,author)=source_parts(&record)?;
+        if !crate::direct::visible_event(&tx,&scope,start,sequence,&record).await?{continue}
         if needs_key(&kind)&&author!=device&&!existing.contains(&sequence){return Err(Error(StatusCode::CONFLICT,"key_grant_pending"));}}
     if through>cursor{return Err(Error(StatusCode::GONE,"resync_required"));}
     let next=previous.max(through);tx.execute("UPDATE history_requests SET through_sequence=$3 WHERE scope_id=$1 AND device_id=$2",&[&scope,&device,&next]).await.map_err(|_|unavailable())?;

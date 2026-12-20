@@ -153,6 +153,7 @@ pub async fn download(State(config):State<Arc<Config>>,headers:HeaderMap,Path((i
         }
     }
     if tx.query_opt("SELECT 1 FROM hidden_content_files WHERE blob_id=$1 LIMIT 1",&[&id]).await.map_err(|_|unavailable())?.is_some(){return Err(forbidden())}
+    if !crate::direct::visible_file(&tx,&scope,&id,crate::direct::history_start(&tx,&scope,&actor.identity.to_vec()).await?).await?{return Err(forbidden())}
     let row=tx.query_one("SELECT length,state FROM blobs WHERE id=$1 FOR SHARE",&[&id]).await.map_err(|_|unavailable())?;
     if row.get::<_,String>(1)!="committed"{return Err(Error(StatusCode::CONFLICT,"blob_unavailable"));}
     let length=row.get::<_,i64>(0) as usize;if n*CHUNK>=length{return Err(invalid());}

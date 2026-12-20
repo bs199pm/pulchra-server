@@ -6,7 +6,8 @@ use axum::{Json,extract::{State,Path},http::HeaderMap};
 use serde_json::{Value,json};
 pub fn validate(kind:&str,p:&BTreeMap<u64,V>)->Result<(),Error>{match kind{
     "dm.create"=>{fields(p,3)?;package(&p[&0])?;if !matches!(&p[&1],V::Text(k) if k=="direct"||k=="group"){return Err(invalid());}package(&p[&2])?;},
-    "dm.invite"=>{fields(p,3)?;fixed(&p[&0])?;fixed(&p[&1])?;package(&p[&2])?;},
+    "dm.invite"=>{fields(p,if p.contains_key(&3){4}else{3})?;
+        if let Some(policy)=p.get(&3){invite_policy(policy)?;}fixed(&p[&0])?;fixed(&p[&1])?;package(&p[&2])?;},
     "dm.accept"|"dm.ignore"=>fields(p,0)?,_=>return Err(invalid()),}Ok(())}
 pub async fn access(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>,needed:i64)->Result<(),Error>{
     let row=tx.query_one("SELECT kind,owner_identity FROM scopes WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?;let kind:String=row.get(0);if kind=="community"{return Ok(());}let owner:Vec<u8>=row.get(1);
@@ -31,11 +32,73 @@ pub async fn invite(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>,target:&Ve
     if social::blocked(tx,actor,target).await?{return Err(forbidden());}
     let permission=tx.query_opt("SELECT dm_permission FROM social_policies WHERE identity_id=$1",&[target]).await.map_err(|_|unavailable())?.map(|r|r.get::<_,i16>(0)).unwrap_or(0);
     if permission==2||(permission==1&&tx.query_opt("SELECT actor FROM social_edges WHERE actor=$1 AND target=$2 AND kind='follow' AND state='active'",&[actor,target]).await.map_err(|_|unavailable())?.is_none()){return Err(forbidden());}
-    let kind:String=tx.query_one("SELECT kind FROM scopes WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?.get(0);let count:i64=tx.query_one("SELECT count(*) FROM memberships WHERE scope_id=$1",&[scope]).await.map_err(|_|unavailable())?.get(0);if count>=if kind=="direct"{2}else{200}{return Err(conflict());}Ok(())
+    let kind:String=tx.query_one("SELECT kind FROM scopes WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?.get(0);let count:i64=tx.query_one("SELECT count(*) FROM memberships WHERE scope_id=$1",&[scope]).await.map_err(|_|unavailable())?.get(0);if count>=200{return Err(conflict());}
+    if kind=="direct" && count>=2 && tx.query_opt("SELECT 1 FROM memberships WHERE scope_id=$1 AND NOT accepted",&[scope]).await.map_err(|_|unavailable())?.is_some(){return Err(conflict())}
+    Ok(())
 }
 pub async fn inspect(State(config):State<Arc<Config>>,headers:HeaderMap,Path(scope):Path<String>)->Result<Json<Value>,Error>{
     let scope=parse_id("scope_",&scope).map_err(|_|invalid())?.to_vec();let mut connection=storage::connect_ready(&config).await.map_err(|_|unavailable())?;let tx=connection.client.transaction().await.map_err(|_|unavailable())?;let actor=auth::authenticate(&tx,&config,&headers).await?;let root=channels::lock(&tx,&scope,false).await?;channels::require_device(&tx,&scope,&root,&actor.identity.to_vec(),&actor.device.to_vec(),1).await?;
     let row=tx.query_one("SELECT kind,revision,key_epoch FROM scopes WHERE id=$1",&[&scope]).await.map_err(|_|unavailable())?;let kind:String=row.get(0);if kind=="community"{return Err(invalid());}
     let rows=tx.query("SELECT identity_id,role,accepted,ignored_at FROM memberships WHERE scope_id=$1 ORDER BY identity_id LIMIT 200",&[&scope]).await.map_err(|_|unavailable())?;let mut members=Vec::new();for row in rows{let id:Vec<u8>=row.get(0);members.push(json!({"identityId":human_id("pid_",&id.as_slice().try_into().map_err(|_|unavailable())?),"role":row.get::<_,String>(1),"accepted":row.get::<_,bool>(2),"ignoredAt":row.get::<_,Option<i64>>(3).map(|n|n.to_string())}));}
     let result=json!({"kind":kind,"revision":row.get::<_,i64>(1).to_string(),"keyEpoch":row.get::<_,i64>(2).to_string(),"members":members});tx.commit().await.map_err(|_|unavailable())?;Ok(Json(result))
+}
+
+fn invite_policy(value:&V)->Result<Option<i64>,Error>{
+    let V::Array(parts)=value else{return Err(invalid())};
+    let [days,V::Text(batch)]=parts.as_slice() else{return Err(invalid())};
+    if batch.len()!=32 || !batch.bytes().all(|b|b.is_ascii_hexdigit()){return Err(invalid())}
+    match days { V::Null=>Ok(None),V::Unsigned(n) if *n<=3650=>Ok(Some(*n as i64)),_=>Err(invalid()) }
+}
+
+// Run under the same scope lock as admission. Never convert while an invitation
+// is merely pending, and never implicitly promote a legacy pair invitation.
+pub async fn admit(tx:&Transaction<'_>,scope:&Vec<u8>,recipient:&Vec<u8>,sequence:i64,policy:Option<&V>)->Result<(),Error>{
+    let pair=tx.query_one("SELECT kind='direct' AND (SELECT count(*) FROM memberships WHERE scope_id=$1)>2 FROM scopes WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?.get::<_,bool>(0);
+    if pair {
+        if policy.is_none(){return Err(conflict())}
+        tx.execute("UPDATE scopes SET kind='group' WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?;
+    }
+    let start=match policy.map(invite_policy).transpose()?.flatten(){
+        None=>0,
+        Some(0)=>sequence,
+        Some(days)=>tx.query_one("SELECT COALESCE(max(sequence),0)+1 FROM events WHERE scope_id=$1 AND sequence<$2
+            AND (accepted_at_ms IS NULL OR accepted_at_ms < (SELECT accepted_at_ms FROM events WHERE scope_id=$1 AND sequence=$2)-$3)",
+            &[scope,&sequence,&(days*86400000)]).await.map_err(|_|unavailable())?.get(0),
+    };
+    tx.execute("UPDATE memberships SET accepted=false,history_start=$3 WHERE scope_id=$1 AND identity_id=$2",&[scope,recipient,&start]).await.map_err(|_|unavailable())?;
+    Ok(())
+}
+
+pub async fn history_start(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>)->Result<i64,Error>{
+    Ok(tx.query_opt("SELECT history_start FROM memberships WHERE scope_id=$1 AND identity_id=$2",&[scope,actor]).await.map_err(|_|unavailable())?.map_or(0,|r|r.get(0)))
+}
+pub async fn visible_object(tx:&Transaction<'_>,scope:&Vec<u8>,object:&Vec<u8>,start:i64)->Result<bool,Error>{
+    Ok(start==0 || tx.query_opt("SELECT 1 FROM object_versions WHERE scope_id=$1 AND object_id=$2 AND sequence<$3 LIMIT 1",&[scope,object,&start]).await.map_err(|_|unavailable())?.is_none())
+}
+
+// The ordered log still carries authority changes. Content and later mutations
+// of inaccessible objects must never be returned to a restricted member.
+pub async fn visible_event(tx:&Transaction<'_>,scope:&Vec<u8>,start:i64,n:i64,record:&[u8])->Result<bool,Error>{
+    if start==0{return Ok(true)}
+    use pulchra_server::wire::{decode,DecodeLimits};
+    let V::Array(v)=decode(record,DecodeLimits::bounded(131072)).map_err(|_|unavailable())? else{return Err(unavailable())};
+    let (Some(V::Text(kind)),Some(V::Map(p)))=(v.get(7),v.get(10)) else{return Err(unavailable())};
+    if kind.starts_with("message.") {
+        if n<start{return Ok(false)}
+        if matches!(kind.as_str(),"message.edit"|"message.pin"|"message.react"|"message.react-cleanup"|"message.delete"){
+            return visible_object(tx,scope,&fixed(p.get(&0).ok_or_else(unavailable)?)?,start).await
+        }
+    }
+    if kind.starts_with("blob."){
+        let blob=fixed(p.get(&0).ok_or_else(unavailable)?)?;
+        return visible_file(tx,scope,&blob,start).await
+    }
+    Ok(true)
+}
+
+pub async fn visible_file(tx:&Transaction<'_>,scope:&Vec<u8>,blob:&Vec<u8>,start:i64)->Result<bool,Error>{
+    Ok(start==0 || tx.query_opt("SELECT 1 FROM blobs b WHERE b.scope_id=$1 AND b.id=$2 AND
+        (b.source_sequence >= $3 OR EXISTS(SELECT 1 FROM blob_references r JOIN object_versions v ON v.scope_id=b.scope_id AND v.sequence=r.sequence
+         WHERE r.blob_id=b.id AND r.active AND r.sequence >= $3 AND NOT EXISTS(SELECT 1 FROM object_versions prior WHERE prior.scope_id=v.scope_id AND prior.object_id=v.object_id AND prior.sequence<$3)))",
+        &[scope,blob,&start]).await.map_err(|_|unavailable())?.is_some())
 }
