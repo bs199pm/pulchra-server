@@ -50,12 +50,18 @@ pub async fn update(State(config):State<Arc<Config>>,headers:HeaderMap,request:R
 pub(crate) fn envelope(row:&tokio_postgres::Row)->Result<Value,Error>{
     let identity:Vec<u8>=row.get(0);Ok(json!({"identityId":human_id("pid_",&identity.as_slice().try_into().map_err(|_|unavailable())?),"revision":row.get::<_,i64>(1).to_string(),"record":STANDARD.encode(row.get::<_,Vec<u8>>(2)),"ed25519":STANDARD.encode(row.get::<_,Vec<u8>>(3)),"mlDsa65":STANDARD.encode(row.get::<_,Vec<u8>>(4)),"certificate":STANDARD.encode(row.get::<_,Vec<u8>>(5)),"rootEd":STANDARD.encode(row.get::<_,Vec<u8>>(6)),"rootMl":STANDARD.encode(row.get::<_,Vec<u8>>(7))}))
 }
+// Registration belongs to the server account, outside the signed profile record.
+fn public_envelope(row:&tokio_postgres::Row)->Result<Value,Error>{
+    let mut result=envelope(row)?;
+    result["registeredAtUnixMs"]=json!(row.get::<_,Option<i64>>("registered_at_unix_ms"));
+    Ok(result)
+}
 async fn fetch(config:Arc<Config>,headers:HeaderMap,id:String,private:bool)->Result<Json<Value>,Error>{
     let identity=parse_id("pid_",&id).map_err(|_|invalid())?.to_vec();let mut connection=storage::connect_ready(&config).await.map_err(|_|unavailable())?;let tx=connection.client.transaction().await.map_err(|_|unavailable())?;let actor=auth::authenticate(&tx,&config,&headers).await?;let own=actor.identity.as_slice()==identity;if private&&!own{return Err(forbidden());}
     if crate::social::blocked(&tx,&actor.identity.to_vec(),&identity).await?{return Err(Error(StatusCode::NOT_FOUND,"profile_unavailable"));}
     let kind=if private{"profile.private"}else{"profile.publish"};
-    let row=tx.query_opt("SELECT p.identity_id,p.revision,p.record,p.ed_signature,p.ml_signature,d.certificate,a.root_ed,a.root_ml FROM profiles p JOIN accounts a ON a.id=p.identity_id JOIN devices d ON d.id=p.device_id WHERE p.identity_id=$1 AND p.kind=$2 AND a.active AND(p.listed OR $3) FOR SHARE OF p,a",&[&identity,&kind,&own]).await.map_err(|_|unavailable())?.ok_or(Error(StatusCode::NOT_FOUND,"profile_unavailable"))?;
-    let result=envelope(&row)?;tx.commit().await.map_err(|_|unavailable())?;Ok(Json(result))
+    let row=tx.query_opt("SELECT p.identity_id,p.revision,p.record,p.ed_signature,p.ml_signature,d.certificate,a.root_ed,a.root_ml,a.registered_at_unix_ms FROM profiles p JOIN accounts a ON a.id=p.identity_id JOIN devices d ON d.id=p.device_id WHERE p.identity_id=$1 AND p.kind=$2 AND a.active AND(p.listed OR $3) FOR SHARE OF p,a",&[&identity,&kind,&own]).await.map_err(|_|unavailable())?.ok_or(Error(StatusCode::NOT_FOUND,"profile_unavailable"))?;
+    let result=if private{envelope(&row)?}else{public_envelope(&row)?};tx.commit().await.map_err(|_|unavailable())?;Ok(Json(result))
 }
 pub async fn public(State(config):State<Arc<Config>>,headers:HeaderMap,Path(id):Path<String>)->Result<Json<Value>,Error>{fetch(config,headers,id,false).await}
 pub async fn private(State(config):State<Arc<Config>>,headers:HeaderMap,Path(id):Path<String>)->Result<Json<Value>,Error>{fetch(config,headers,id,true).await}
@@ -67,8 +73,8 @@ pub async fn directory(State(config):State<Arc<Config>>,headers:HeaderMap,query:
     let after=if q.after.is_empty(){vec![0;32]}else{parse_id("pid_",&q.after).map_err(|_|invalid())?.to_vec()};
     let search=format!("%{}%",q.q.to_lowercase().replace('\\',"\\\\").replace('%',"\\%").replace('_',"\\_"));
     let mut connection=storage::connect_ready(&config).await.map_err(|_|unavailable())?;let tx=connection.client.transaction().await.map_err(|_|unavailable())?;let actor=auth::authenticate(&tx,&config,&headers).await?;
-    let rows=tx.query("SELECT p.identity_id,p.revision,p.record,p.ed_signature,p.ml_signature,d.certificate,a.root_ed,a.root_ml FROM profiles p JOIN accounts a ON a.id=p.identity_id JOIN devices d ON d.id=p.device_id WHERE p.kind='profile.publish' AND p.listed AND a.active AND NOT EXISTS(SELECT 1 FROM bot_identities bot WHERE bot.identity_id=p.identity_id) AND p.identity_id>$1 AND NOT EXISTS(SELECT 1 FROM social_edges b WHERE b.kind='block' AND((b.actor=$4 AND b.target=p.identity_id)OR(b.target=$4 AND b.actor=p.identity_id))) AND lower(p.username||' '||p.display_name) LIKE $2 ORDER BY p.identity_id LIMIT $3 FOR SHARE OF p,a",&[&after,&search,&i64::from(q.limit),&actor.identity.to_vec()]).await.map_err(|_|unavailable())?;
-    let items=rows.iter().map(envelope).collect::<Result<Vec<_>,_>>()?;let next=items.last().map(|item|item["identityId"].clone());tx.commit().await.map_err(|_|unavailable())?;Ok(Json(json!({"items":items,"next":next,"rescanOnChange":true})))
+    let rows=tx.query("SELECT p.identity_id,p.revision,p.record,p.ed_signature,p.ml_signature,d.certificate,a.root_ed,a.root_ml,a.registered_at_unix_ms FROM profiles p JOIN accounts a ON a.id=p.identity_id JOIN devices d ON d.id=p.device_id WHERE p.kind='profile.publish' AND p.listed AND a.active AND NOT EXISTS(SELECT 1 FROM bot_identities bot WHERE bot.identity_id=p.identity_id) AND p.identity_id>$1 AND NOT EXISTS(SELECT 1 FROM social_edges b WHERE b.kind='block' AND((b.actor=$4 AND b.target=p.identity_id)OR(b.target=$4 AND b.actor=p.identity_id))) AND lower(p.username||' '||p.display_name) LIKE $2 ORDER BY p.identity_id LIMIT $3 FOR SHARE OF p,a",&[&after,&search,&i64::from(q.limit),&actor.identity.to_vec()]).await.map_err(|_|unavailable())?;
+    let items=rows.iter().map(public_envelope).collect::<Result<Vec<_>,_>>()?;let next=items.last().map(|item|item["identityId"].clone());tx.commit().await.map_err(|_|unavailable())?;Ok(Json(json!({"items":items,"next":next,"rescanOnChange":true})))
 }
 
 // Server-owned registration metadata is separate from signed public profile claims.
