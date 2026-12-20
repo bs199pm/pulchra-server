@@ -44,11 +44,17 @@ jobs:
         run: |
           python -m unittest discover -s tools -p test_package_release.py
           python -m unittest discover -s tools -p test_publish_packages.py
+          python -m unittest discover -s tools -p test_verify_release.py
       - name: Package native server
         env:
           RELEASE_VERSION: ${{ inputs.version }}
         shell: pwsh
-        run: python tools/package_release.py --version $env:RELEASE_VERSION
+        run: |
+          if ($IsLinux) {
+            python tools/build_linux_release.py --version $env:RELEASE_VERSION
+          } else {
+            python tools/package_release.py --version $env:RELEASE_VERSION
+          }
       - name: Verify Windows platform selection
         if: runner.os == 'Windows'
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/test_updates.ps1

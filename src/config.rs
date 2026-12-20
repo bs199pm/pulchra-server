@@ -13,6 +13,8 @@ pub struct MediaConfig {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(skip)]
+    pub gifs: Option<std::sync::Arc<crate::gifs::Provider>>,
     pub bind: SocketAddr,
     #[serde(default)]
     pub media: Option<MediaConfig>,

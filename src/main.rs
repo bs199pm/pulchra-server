@@ -1,3 +1,4 @@
+mod gifs;
 mod update_signature;
 mod reports;
 mod report_preparations;
@@ -65,6 +66,7 @@ async fn main() {
     }
 }
 
+mod route_identity;
 async fn run() -> Result<(), &'static str> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     if arguments.first().is_some_and(|arg| arg == "--verify-update") {
@@ -76,7 +78,7 @@ async fn run() -> Result<(), &'static str> {
     if arguments.len() != 2 || arguments[0] != "--config" {
         return Err("usage: pulchra-server [--migrate] --config <configuration.json>");
     }
-    let config = Config::load(std::path::Path::new(&arguments[1]))?;
+    let mut config = Config::load(std::path::Path::new(&arguments[1]))?;
     if migration {
         storage::migrate(&config).await?;
         println!("schema ready");
@@ -89,6 +91,13 @@ async fn run() -> Result<(), &'static str> {
     tokio::fs::create_dir_all(&config.blob_dir).await.map_err(|_| "blob directory unavailable")?;
     let listener = tokio::net::TcpListener::bind(config.bind).await.map_err(|_| "listen address unavailable")?;
     let address = listener.local_addr().map_err(|_| "listen address unavailable")?;
+    let key_path=std::path::Path::new(&arguments[1]).with_file_name("klipy.key");
+    if key_path.exists() {
+        if let Ok(key)=std::fs::read_to_string(key_path) {
+            config.gifs=gifs::Provider::connect(key.trim()).await.map(Arc::new);
+        }
+        if config.gifs.is_none(){eprintln!("GIF discovery disabled: KLIPY verification failed");}
+    }
     let changes=change_stream::start(config.clone());
     let media=media_transport::Service::start(config.media.as_ref()).await?;
     // Each address forwarding to this running server can answer the same fresh challenge.
@@ -106,6 +115,7 @@ async fn run() -> Result<(), &'static str> {
         }))
         .route("/health/live", get(|| async { Json(json!({"status": "live"})) }))
         .route("/health/ready", get(readiness))
+        .route("/v1/gifs",post(gifs::browse))
         .route("/v1/capabilities", get(capabilities))
         .route("/v1/error-reports",post(error_reports::receive).layer(DefaultBodyLimit::max(256)))
         .route("/v1/anonymous-identities",post(anonymous::register))
@@ -210,10 +220,11 @@ async fn run() -> Result<(), &'static str> {
         .route("/v1/prekeys/{id}/command-window",post(prekeys::window::publish).get(prekeys::window::fetch))
         .fallback(|| async { (StatusCode::NOT_FOUND, Json(json!({"error": "unsupported_route"}))) })
         .layer(DefaultBodyLimit::max(1024 * 1024))
-        .layer(axum::middleware::from_fn(admission::limit))
         .layer(axum::Extension(media))
         .layer(axum::Extension(changes.clone()))
         .with_state(Arc::new(config));
+    let app = route_identity::attach(app, &maintenance_config.blob_dir)?
+        .layer(axum::middleware::from_fn(admission::limit));
     tokio::spawn(async {loop{tokio::time::sleep(std::time::Duration::from_secs(5)).await;admission::snapshot();}});
     tokio::spawn(async move {
         loop {
@@ -270,11 +281,15 @@ async fn capabilities(State(config): State<Arc<Config>>) -> impl axum::response:
     static RELEASE: std::sync::LazyLock<String> = std::sync::LazyLock::new(||
         release_version().unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned()));
     // Older hosts strictly validate the JSON fields and the wire version.
-    ([("pulchra-server-version", RELEASE.as_str())], Json(json!({
+    let mut result=json!({
         "version": 1, "networkId": config.network_id, "origin": config.public_origin,
         "callControl": {"version":1,"maxDevices":16,"maxRetainedCallsPerScope":8,"leaseSeconds":30,"maxLiveReceipts":64,"keyDistributionAvailable":true,"mediaTransportAvailable":config.media.is_some()},
         "operations": ["account.register","session.create","session.inspect","call.control","call.read","call.keys.publish","call.key.read","conversation.create","member.admit","key-package.read","prekey.publish","prekey.read","prekeys.list","message.append","events.read","events.watch","signals.watch","inbox.watch","role.put","role.reorder","role.delete","role.assign","role.unassign","role.protected","channel.create","channel.grant","channel.overwrite","channels.list","channels.list-permissions","read-state.head","invite.policy","invite.create","invite.revoke","invite.remove","invite.redeem","invite.decide","join-requests.list","member.remove","member.unban","channel.remove","devices.list","device.revoke","key.grant","key.provision","key-grants.read","history-work.list","history-work.advance","owner.transfer","bot.admit"], "maxRequestBytes": 1024 * 1024, "maxPageSize": 100
-    })))
+    });
+    if config.gifs.is_some() {
+        result["operations"].as_array_mut().unwrap().extend(["gif.search","gif.trending","gif.categories"].map(Value::from));
+    }
+    ([("pulchra-server-version", RELEASE.as_str())], Json(result))
 }
 
 async fn shutdown() {

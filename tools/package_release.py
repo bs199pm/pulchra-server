@@ -40,6 +40,7 @@ def linux_archive(binary, version, manifest):
                 info = tarfile.TarInfo(name)
                 info.size, info.mode = len(data), mode
                 archive.addfile(info, io.BytesIO(data))
+        staged.chmod(0o644)  # The Docker builder and the release runner can have different UIDs.
         os.replace(staged, destination)
     finally:
         staged.unlink(missing_ok=True)
@@ -66,6 +67,10 @@ def main():
         os.environ['PULCHRA_OFFLINE'] = '1'
     windows = sys.platform == 'win32'
     target = 'x86_64-pc-windows-msvc' if windows else 'x86_64-unknown-linux-gnu'
+    # The Windows release coordinator qualifies a native build without --target.
+    if windows:
+        os.environ['CARGO_ENCODED_RUSTFLAGS'] = '-D\x1fwarnings'
+    target_args = [] if windows else ['--target', target]
     source = ROOT
 
     def guard(*arguments):
@@ -80,11 +85,12 @@ def main():
     try:
         print(f'Building {target} release {version}', flush=True)
         guard('run', '--', 'build', '--locked', *(['--offline'] if args.offline else []),
-              '--release', '--target', target, '--bin', 'pulchra-server')
+              '--release', *target_args, '--bin', 'pulchra-server')
     finally:
         print(guard('status'), flush=True)
     filename = 'pulchra-server.exe' if windows else 'pulchra-server'
-    binary = Path(guard('path', '--relative', f'{target}/release/{filename}'))
+    relative = f'release/{filename}' if windows else f'{target}/release/{filename}'
+    binary = Path(guard('path', '--relative', relative))
     smoke = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
     if smoke.returncode != 2 or 'usage: pulchra-server' not in smoke.stderr:
         raise RuntimeError('Native executable did not pass its CLI startup check')

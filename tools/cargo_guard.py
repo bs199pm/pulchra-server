@@ -534,12 +534,15 @@ def bounded_cargo(lane: str, arguments: Sequence[str], cache: Path, target: Path
         for source, replacement in zip(paths, ("/build/home", "/build/cargo", "/build/source")):
             for prefix in dict.fromkeys((str(source), source.as_posix())):
                 flags.append(f"--remap-path-prefix={prefix}={replacement}")
-        env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
         if os.name == "nt":
+            # Make the PE timestamp content-derived. Pass this through rustc
+            # so Cargo also invalidates cached binaries linked in clock mode.
+            flags.append("-Clink-arg=/Brepro")
             # MSVC needs deterministic mode for /pathmap to rewrite __FILE__.
             native_flags = env.get("AWS_LC_SYS_CFLAGS", env.get("CFLAGS", ""))
             mapping = subprocess.list2cmdline([f"/pathmap:{Path.home()}=/build/home"])
             env["AWS_LC_SYS_CFLAGS"] = native_flags + " /experimental:deterministic " + mapping
+        env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
     env.pop("CARGO_BUILD_TARGET_DIR", None)
     env["CARGO_TARGET_DIR"] = str(target)
     print(
