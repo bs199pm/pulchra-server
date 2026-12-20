@@ -25,12 +25,6 @@ pub async fn record(tx:&Transaction<'_>, scope:&Vec<u8>, root:&Vec<u8>, actor:&V
                 &[scope,&object,actor,&tag]).await.map_err(|_|unavailable())?.is_some(){return Ok(())}
             "reactions"
         },
-        "emoji.put"=>{
-            let Some(V::Bytes(entry))=payload.get(&0) else{return Err(invalid())};
-            if tx.query_opt("SELECT 1 FROM community_catalog_assets WHERE scope_id=$1 AND kind='emoji' AND id=$2",
-                &[scope,entry]).await.map_err(|_|unavailable())?.is_some(){return Ok(())}
-            "emojisAdded"
-        },
         _=>return Ok(())
     };
     let group=if family=="community"{root.as_slice()}else{&[]};
@@ -74,6 +68,7 @@ pub async fn read(State(config):State<Arc<Config>>,headers:HeaderMap,Path(id):Pa
     for row in rows{
         let group:Vec<u8>=row.get(0);
         let id=if group.is_empty(){String::new()}else{human_id("scope_",&group.try_into().map_err(|_|unavailable())?)};
+        // Existing Hosts require this legacy field. No emoji activity is stored.
         let counts=groups.entry(id).or_insert_with(||json!({"messages":0,"reactions":0,"posts":0,"emojisAdded":0}));
         counts[row.get::<_,String>(1)]=json!(row.get::<_,i64>(2));
     }

@@ -200,7 +200,7 @@ pub(crate) async fn apply_operation(config:&Config,headers:&HeaderMap,request:En
     if !retried && matches!(kind.as_str(),"channel.create"|"channel.metadata"|"channel.placement"|"channel.overwrite"|"channel.remove"|"channel.delete"){
         crate::channels::wake_catalog(tx,&scope,&root).await?;
     }
-    if !retried && matches!(kind.as_str(),"message.append"|"message.reply"|"message.react"|"emoji.put") {
+    if !retried && matches!(kind.as_str(),"message.append"|"message.reply"|"message.react") {
         crate::contributions::record(tx,&scope,&root,&identity,kind,payload,anonymous).await?;
     }
     if !retried&&matches!(kind.as_str(),"message.append"|"message.reply"|"command.invoke"|"command.interact"|"blob.commit"){crate::objects::register(&tx,&scope,&operation,&identity,receipt.sequence).await?;}
