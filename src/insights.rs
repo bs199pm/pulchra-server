@@ -78,12 +78,97 @@ pub async fn publish(State(config):State<Arc<Config>>, headers:HeaderMap, Json(i
 #[serde(deny_unknown_fields)]
 pub struct FactsPage{part:String,after:i64}
 
+// Mirror deletion::community and its cascading deletes. This estimates reusable
+// row space and file bytes, excluding shared pages, indexes and retained
+// tombstones. Only the aggregate crosses the community insights boundary.
+#[derive(Default)]
+struct Storage {
+    bytes: Option<i64>,
+    payload: Option<Vec<i64>>,
+}
+
+async fn community_storage(tx:&mut Transaction<'_>, root:&Vec<u8>, ttl:i64)->Result<Storage,Error>{
+    let mut sql=String::from("WITH owned AS (SELECT id FROM scopes WHERE id=$1 OR parent_id=$1),
+        cases AS (SELECT id FROM report_cases WHERE root_id=$1)
+        , totals AS (SELECT COALESCE(sum(bytes),0)::bigint AS bytes FROM (
+        SELECT sum(pg_column_size(metadata)) AS bytes FROM scopes WHERE id IN (SELECT id FROM owned)
+        UNION ALL
+        SELECT sum(LEAST($2::bigint,b.length-c.chunk_index::bigint*$2)+pg_column_size(c))
+        FROM blobs b JOIN blob_chunks c ON c.blob_id=b.id
+        WHERE b.scope_id IN (SELECT id FROM owned) AND NOT b.reclaimed
+          AND (b.state='committed' OR (b.state='uploading' AND b.created_at>=now()-($3::bigint*interval '1 second')))");
+    // Fixed identifiers only. Count a file once whatever its reference count,
+    // and only count chunks already accepted for an incomplete upload.
+    for (predicate,tables) in [
+        ("scope_id IN (SELECT id FROM owned)", &[
+            "events","insights_intervals","insights_interactions","object_grants","recipient_packages",
+            "history_requests","channel_overwrites","channel_audience","role_assignments","roles",
+            "protected_role_metadata","memberships","join_requests","invitations","invite_policies",
+            "anonymous_identities","bot_invocations","bot_catalog_keys","bot_definitions","bot_catalogs",
+            "bot_catalog_receipts","bot_installations","read_states","state_receipts","forward_sources",
+            "post_shares","reaction_events","reactions","object_versions","bot_controls","content_objects",
+        ][..]),
+        ("scope_id=$1", &["channel_groups","community_catalog_assets","community_rules",
+            "community_rules_acceptances","community_listings"][..]),
+        ("community=$1", &["community_audit","insights_membership"][..]),
+        ("root_id=$1", &["report_cases","report_usage"][..]),
+        ("case_id IN (SELECT id FROM cases)", &["report_grants","report_images","report_packets",
+            "report_readers","report_receipts","report_sources","case_attachment_hides","case_post_hides",
+            "report_capsules","report_restrictions"][..]),
+    ] {
+        for table in tables {
+            sql.push_str(&format!(" UNION ALL SELECT sum(pg_column_size(t)) FROM {table} t WHERE {predicate}"));
+        }
+    }
+    sql.push_str(") AS sizes) ");
+    sql.push_str(include_str!("storage_forecast.sql"));
+    let chunk=crate::blobs::CHUNK as i64;
+    // A large community can exceed the server statement deadline. Roll back
+    // only this measurement so the rest of Insights remains available.
+    let measurement=tx.transaction().await.map_err(|_|unavailable())?;
+    match measurement.query_one(&sql,&[root,&chunk,&ttl]).await {
+        Ok(row)=>{
+            measurement.commit().await.map_err(|_|unavailable())?;
+            Ok(Storage{bytes:row.get(0),payload:row.get(1)})
+        }
+        Err(error) if error.code()==Some(&tokio_postgres::error::SqlState::QUERY_CANCELED)=>{
+            measurement.rollback().await.map_err(|_|unavailable())?;
+            Ok(Storage::default())
+        }
+        Err(_)=>Err(unavailable()),
+    }
+}
+
+// Bounded daily collection runs even when nobody has opened Insights.
+// Share-lock the root against deletion while measuring a single community.
+pub async fn sample_storage(config:&Config)->Result<(),Error>{
+    let day=auth::now()?/86400;
+    let mut connection=storage::connect_ready(config).await.map_err(|_|unavailable())?;
+    let candidates=connection.client.query(
+        "SELECT id FROM scopes s WHERE parent_id IS NULL AND kind='community' AND NOT deleted
+         AND NOT EXISTS (SELECT 1 FROM community_storage_daily d WHERE d.community=s.id AND d.day=$1)
+         ORDER BY id LIMIT 8",&[&day]).await.map_err(|_|unavailable())?;
+    for row in candidates {
+        let root:Vec<u8>=row.get(0);
+        let mut tx=connection.client.transaction().await.map_err(|_|unavailable())?;
+        if tx.query_opt("SELECT id FROM scopes WHERE id=$1 AND NOT deleted FOR SHARE SKIP LOCKED",
+            &[&root]).await.map_err(|_|unavailable())?.is_none(){continue;}
+        let sample=community_storage(&mut tx,&root,config.blob_upload_ttl_seconds as i64).await?;
+        tx.execute("INSERT INTO community_storage_daily (community,day,bytes,payload_bytes) VALUES ($1,$2,$3,$4)
+            ON CONFLICT DO NOTHING",&[&root,&day,&sample.bytes,&sample.payload.as_ref().map(|v|v[0])]).await.map_err(|_|unavailable())?;
+        tx.execute("DELETE FROM community_storage_daily WHERE community=$1 AND day<$2",
+            &[&root,&(day-89)]).await.map_err(|_|unavailable())?;
+        tx.commit().await.map_err(|_|unavailable())?;
+    }
+    Ok(())
+}
+
 pub async fn facts(State(config):State<Arc<Config>>,headers:HeaderMap,Path(id):Path<String>,Query(page):Query<FactsPage>)
     ->Result<Json<Value>,Error>{
     let scope=parse_id("scope_",&id).map_err(|_|invalid())?.to_vec();
     if page.after<0 {return Err(invalid())}
     let mut connection=storage::connect_ready(&config).await.map_err(|_|unavailable())?;
-    let tx=connection.client.transaction().await.map_err(|_|unavailable())?;
+    let mut tx=connection.client.transaction().await.map_err(|_|unavailable())?;
     let actor=auth::authenticate(&tx,&config,&headers).await?;
     let root=channels::lock(&tx,&scope,false).await?;
     crate::channel_groups::authorize(&tx,&root,&root).await?;
@@ -141,7 +226,19 @@ pub async fn facts(State(config):State<Arc<Config>>,headers:HeaderMap,Path(id):P
         (SELECT (extract(epoch from started_at)*1000)::bigint AS start_ms,
             (SELECT accepted_ms FROM community_audit WHERE community=$1 AND action='community.create'
                 ORDER BY ordinal LIMIT 1) AS created_ms FROM insights_coverage) AS coverage",&[&root]).await.map_err(|_|unavailable())?;
+    // The members page is community-only. Run once, independent of the
+    // activity period and the number of continuations or visible channels.
+    let mut storage_history=Vec::new();
+    let sample=if page.part=="members" && page.after==0 {
+        let today=auth::now()?/86400;
+        for row in tx.query("SELECT day,bytes,payload_bytes FROM community_storage_daily
+            WHERE community=$1 AND day >= $2 AND day < $3 AND bytes IS NOT NULL ORDER BY day",
+            &[&root,&(today-89),&today]).await.map_err(|_|unavailable())? {
+            storage_history.push((row.get::<_,i64>(0),row.get::<_,i64>(1),row.get::<_,Option<i64>>(2)));
+        }
+        community_storage(&mut tx,&root,config.blob_upload_ttl_seconds as i64).await?
+    }else{Storage::default()};
     tx.commit().await.map_err(|_|unavailable())?;
-    Ok(Json(json!({"items":items,"next":next,"totalMembers":summary.get::<_,i64>(0),
+    Ok(Json(json!({"storageHistory":storage_history,"storageBytes":sample.bytes,"storagePayload":sample.payload,"items":items,"next":next,"totalMembers":summary.get::<_,i64>(0),
         "coverageMs":summary.get::<_,i64>(1),"coveredSinceCreation":summary.get::<_,bool>(2)})))
 }

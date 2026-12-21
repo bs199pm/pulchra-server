@@ -228,6 +228,7 @@ async fn run() -> Result<(), &'static str> {
     tokio::spawn(async {loop{tokio::time::sleep(std::time::Duration::from_secs(5)).await;admission::snapshot();}});
     tokio::spawn(async move {
         loop {
+            if insights::sample_storage(&maintenance_config).await.is_err(){eprintln!("Storage sampling will retry");}
             if blobs::maintain(&maintenance_config,true).await.is_err(){eprintln!("Blob maintenance will retry");}
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             error_reports::flush();

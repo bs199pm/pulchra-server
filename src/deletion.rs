@@ -34,6 +34,7 @@ pub async fn community(tx:&Transaction<'_>,scope:&Vec<u8>,sequence:i64)->Result<
         tx.execute("DELETE FROM events WHERE scope_id=$1 AND NOT(scope_id=$2 AND sequence=$3)",&[&id,scope,&sequence]).await.map_err(|_|unavailable())?;
         tx.execute("UPDATE scopes SET deleted=true,metadata=NULL,retained_after=committed_sequence,key_epoch=key_epoch+1 WHERE id=$1",&[&id]).await.map_err(|_|unavailable())?;
     }
+    tx.execute("DELETE FROM community_storage_daily WHERE community=$1",&[scope]).await.map_err(|_|unavailable())?;
     tx.execute("DELETE FROM insights_membership WHERE community=$1",&[scope]).await.map_err(|_|unavailable())?;
     Ok(())
 }
