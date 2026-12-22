@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 use tokio_postgres::Transaction;
 
+const VIDEO_GRACE_MS: i64 = 5_000;
+
 fn window(durations: &[V]) -> Result<i64, Error> {
     if durations.is_empty() || durations.len() > 20 {
         return Err(invalid());
@@ -25,9 +27,12 @@ fn window(durations: &[V]) -> Result<i64, Error> {
     let mut total = 0i64;
     for duration in durations {
         let ms = counter(duration)?;
-        total = total
-            .checked_add(if ms == 0 { 30_000 } else { ms })
-            .ok_or_else(invalid)?;
+        let viewing_ms = if ms == 0 {
+            30_000
+        } else {
+            ms.checked_add(VIDEO_GRACE_MS).ok_or_else(invalid)?
+        };
+        total = total.checked_add(viewing_ms).ok_or_else(invalid)?;
     }
     if total > 9_000_000_000_000_000 {
         return Err(invalid());
@@ -257,9 +262,9 @@ pub async fn authorize_chunk(
     let policy=tx.query_opt("SELECT gallery_ms IS NOT NULL FROM message_lifetimes WHERE scope_id=$1 AND object_id=$2
       AND NOT purged AND (expires_at_ms IS NULL OR expires_at_ms>extract(epoch FROM clock_timestamp())*1000)",
       &[&scope,&object]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;
-    tx.query_opt(
-        "SELECT 1 FROM content_objects WHERE scope_id=$1 AND object_id=$2 AND NOT deleted",
-        &[&scope, &object],
+    let message = tx.query_opt(
+        "SELECT author=$3 FROM content_objects WHERE scope_id=$1 AND object_id=$2 AND NOT deleted",
+        &[&scope, &object, &identity],
     )
     .await
     .map_err(|_| unavailable())?
@@ -268,6 +273,11 @@ pub async fn authorize_chunk(
         return Ok(());
     }
     let attempt = attempt.ok_or_else(forbidden)?;
+    // Only the authenticated author may reread a live gallery without using
+    // a recipient session. Ordinary attachment downloads still require a non-gallery policy.
+    if message.get::<_, bool>(0) {
+        return Ok(());
+    }
     tx.query_opt(
         "SELECT 1 FROM gallery_transition($1,$2,$3,$4,$5::text::uuid,'status')",
         &[&scope, &object, &identity, &device, &attempt],
@@ -364,10 +374,12 @@ mod tests {
     use super::*;
     #[test]
     fn gallery_window() {
+        assert_eq!(window(&[V::Unsigned(60_000)]).ok(), Some(65_000));
+        assert_eq!(window(&[V::Unsigned(0)]).ok(), Some(30_000));
         let image = V::Unsigned(0);
         assert_eq!(
-            window(&[image.clone(), image, V::Unsigned(5001)]).ok(),
-            Some(65001)
+            window(&[image.clone(), image, V::Unsigned(5001), V::Unsigned(60_000)]).ok(),
+            Some(135_001)
         );
         assert_eq!(window(&[V::Unsigned(1000)]).ok(), Some(30000));
         assert!(window(&[]).is_err());
