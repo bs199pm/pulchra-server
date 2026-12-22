@@ -9,7 +9,7 @@ use std::{collections::BTreeMap,sync::Arc};
 
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
-pub(crate) struct Envelope { pub(crate) record:String,pub(crate) ed25519:String,pub(crate) ml_dsa65:String,pub(crate) community_channel_key:Option<String>,pub(crate) invitation_token:Option<String>,pub(crate) anonymous_proof:Option<auth::Proof> }
+pub(crate) struct Envelope { pub(crate) expiring_content:Option<String>, pub(crate) record:String,pub(crate) ed25519:String,pub(crate) ml_dsa65:String,pub(crate) community_channel_key:Option<String>,pub(crate) invitation_token:Option<String>,pub(crate) anonymous_proof:Option<auth::Proof> }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Page { after:String,limit:u32 }
@@ -81,7 +81,7 @@ pub(crate) async fn apply_operation(config:&Config,headers:&HeaderMap,request:En
         "member.admit"|"bot.admit"=>{ fields(payload,3)?;package(&payload[&2])?;(fixed(&payload[&0])?,fixed(&payload[&1])?) },
         "message.reply"|"message.react"|"message.pin"|"message.react-cleanup"=>{crate::interactions::validate(kind,payload)?;(identity.clone(),device.clone())},
         "message.edit"|"message.delete"=>{crate::objects::validate(kind,payload)?;(identity.clone(),device.clone())},
-        "message.append"=>{fields(payload,if payload.contains_key(&1){2}else{1})?;encrypted_message(&payload[&0])?;crate::objects::attachment_ids(payload.get(&1))?;(identity.clone(),device.clone())},
+        "message.append"=>{crate::lifetimes::validate(payload,0)?;encrypted_message(&payload[&0])?;crate::objects::attachment_ids(payload.get(&1))?;(identity.clone(),device.clone())},
         "key.grant"|"key.provision"=>{crate::history::validate(kind,payload)?;(fixed(&payload[&0])?,fixed(&payload[&1])?)},
         "member.unban"=>{fields(payload,1)?;fixed(&payload[&0])?;(identity.clone(),device.clone())},
         "member.remove"|"channel.remove"=>{crate::removal::validate(payload)?;(identity.clone(),device.clone())},
@@ -204,6 +204,9 @@ pub(crate) async fn apply_operation(config:&Config,headers:&HeaderMap,request:En
         crate::contributions::record(tx,&scope,&root,&identity,kind,payload,anonymous).await?;
     }
     if !retried&&matches!(kind.as_str(),"message.append"|"message.reply"|"command.invoke"|"command.interact"|"blob.commit"){crate::objects::register(&tx,&scope,&operation,&identity,receipt.sequence).await?;}
+    if !retried && matches!(kind.as_str(),"message.append"|"message.reply"){
+        crate::lifetimes::register(&tx,&scope,&operation,&input.device,payload,u64::from(kind=="message.reply"),anonymous,config,request.expiring_content.as_deref()).await?;
+    }
     if !retried&&kind=="message.append"{crate::bot_commands::reply(&tx,&scope,&identity,&operation).await?;}
     if !retried&&kind.starts_with("group."){crate::channel_groups::apply(&tx,&scope,&identity,&input.device,kind,payload,receipt.sequence).await?;}
     if !retried&&catalog_asset{crate::community_emojis::apply(&tx,&scope,kind,payload,receipt.sequence).await?;}
@@ -337,7 +340,10 @@ pub(crate) async fn events(State(config):State<Arc<Config>>,headers:HeaderMap,Pa
     let state=tx.query_opt("SELECT committed_sequence,retained_after,revision,key_epoch,visibility_revision FROM scopes WHERE id=$1 FOR SHARE",&[&scope]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;
     let head:i64=state.get(0);let floor:i64=state.get(1);
     if after<floor||after>head {return Err(Error(StatusCode::GONE,"resync_required"));}
-    let rows=tx.query("SELECT e.sequence,e.record,e.ed_signature,e.ml_signature,e.redacted_by,e.original_digest,t.record,t.ed_signature,t.ml_signature,e.accepted_at_ms,h.object_id FROM events e LEFT JOIN hidden_content_sequences h ON h.scope_id=e.scope_id AND h.sequence=e.sequence LEFT JOIN events t ON t.scope_id=e.scope_id AND t.sequence=e.redacted_by WHERE e.scope_id=$1 AND e.sequence>$2 AND e.sequence<=$3 ORDER BY e.sequence LIMIT $4",&[&scope,&after,&head,&i64::from(page.limit)]).await.map_err(|_|unavailable())?;
+    let rows=tx.query("SELECT e.sequence,e.record,e.ed_signature,e.ml_signature,e.redacted_by,e.original_digest,t.record,t.ed_signature,t.ml_signature,e.accepted_at_ms,h.object_id,l.object_id,l.expires_at_ms FROM events e
+        LEFT JOIN object_versions v ON v.scope_id=e.scope_id AND v.sequence=e.sequence
+        LEFT JOIN message_lifetimes l ON l.scope_id=v.scope_id AND l.object_id=v.object_id AND l.expires_at_ms IS NOT NULL
+        LEFT JOIN hidden_content_sequences h ON h.scope_id=e.scope_id AND h.sequence=e.sequence LEFT JOIN events t ON t.scope_id=e.scope_id AND t.sequence=e.redacted_by WHERE e.scope_id=$1 AND e.sequence>$2 AND e.sequence<=$3 ORDER BY e.sequence LIMIT $4",&[&scope,&after,&head,&i64::from(page.limit)]).await.map_err(|_|unavailable())?;
     let start=crate::direct::history_start(&tx,&scope,&actor.identity.to_vec()).await?;
     let mut next=after;let mut events=Vec::with_capacity(rows.len());
     for row in rows {
@@ -365,6 +371,13 @@ pub(crate) async fn events(State(config):State<Arc<Config>>,headers:HeaderMap,Pa
         else{events.push(json!({"sequence":sequence.to_string(),"redacted":true,"originalDigest":STANDARD.encode(row.get::<_,Vec<u8>>(5)),"tombstoneSequence":row.get::<_,i64>(4).to_string(),"tombstone":{"record":STANDARD.encode(row.get::<_,Vec<u8>>(6)),"ed25519":STANDARD.encode(row.get::<_,Vec<u8>>(7)),"mlDsa65":STANDARD.encode(row.get::<_,Vec<u8>>(8))}}));}
         // This is central server observation metadata. Signature verification still
         // covers the original record; old rows remain explicitly unknown.
+        if let Some(expiry)=row.get::<_,Option<i64>>(12) {
+            let event=events.last_mut().ok_or_else(unavailable)?;
+            if event["redacted"]!=true{
+                let id:Vec<u8>=row.get(11);
+                event["expiringContent"]=crate::lifetimes::read_body(&config,&scope,&id,expiry).await?;
+            }
+        }
         let accepted:Option<i64>=row.get(9);
         events.last_mut().ok_or_else(unavailable)?["acceptedAtMs"]=json!(accepted.map(|n|n.to_string()));
     }

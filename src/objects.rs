@@ -35,6 +35,7 @@ pub async fn register(tx:&Transaction<'_>,scope:&Vec<u8>,object:&Vec<u8>,author:
 pub async fn apply(tx:&Transaction<'_>,scope:&Vec<u8>,root:&Vec<u8>,actor:&Vec<u8>,device:&Vec<u8>,kind:&str,p:&BTreeMap<u64,V>,sequence:i64)->Result<(),Error>{
     let object=fixed(&p[&0])?;let expected=counter(&p[&1])?;
     let row=tx.query_opt("SELECT author,revision,deleted FROM content_objects WHERE scope_id=$1 AND object_id=$2 FOR UPDATE",&[scope,&object]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;
+    if kind=="message.edit"&&tx.query_opt("SELECT 1 FROM message_lifetimes WHERE scope_id=$1 AND object_id=$2",&[scope,&object]).await.map_err(|_|unavailable())?.is_some(){return Err(forbidden())}
     if kind=="message.edit"&&tx.query_opt("SELECT 1 FROM case_post_hides WHERE scope_id=$1 AND object_id=$2 LIMIT 1",&[scope,&object]).await.map_err(|_|unavailable())?.is_some(){return Err(forbidden());}
     if row.get::<_,bool>(2){return Err(Error(StatusCode::GONE,"object_deleted"));}
     let author:Vec<u8>=row.get(0);let revision:i64=row.get(1);if author!=*actor{if kind!="message.delete"{return Err(forbidden());}channels::require(tx,scope,root,actor,1<<8).await?;}
@@ -75,7 +76,7 @@ pub async fn attachments(tx:&Transaction<'_>,scope:&Vec<u8>,root:&Vec<u8>,object
     }
     if ids.iter().any(|id|!affected.contains(id)){channels::require(tx,scope,root,actor,3|(1<<7)).await?;}
     for id in ids{
-        let row=tx.query_opt("SELECT state FROM blobs WHERE id=$1 AND scope_id=$2 FOR UPDATE",&[id,scope]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;if row.get::<_,String>(0)!="committed"{return Err(conflict());}
+        let row=tx.query_opt("SELECT state FROM blobs WHERE id=$1 AND scope_id=$2 AND NOT EXISTS (SELECT FROM protected_attachments WHERE blob_id=$1 AND object_id IS DISTINCT FROM $3) FOR UPDATE",&[id,scope,object]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;if row.get::<_,String>(0)!="committed"{return Err(conflict());}
         if tx.query_one("SELECT count(*) FROM blob_references WHERE blob_id=$1 AND active",&[id]).await.map_err(|_|unavailable())?.get::<_,i64>(0)>=128{return Err(Error(StatusCode::TOO_MANY_REQUESTS,"blob_reference_limit"));}
         tx.execute("INSERT INTO blob_references(blob_id,sequence,device_id) VALUES($1,$2,$3)",&[id,&sequence,device]).await.map_err(|_|unavailable())?;affected.insert(id.clone());
     }

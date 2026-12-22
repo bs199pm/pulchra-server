@@ -12,17 +12,18 @@ pub const MAX_BLOB_BYTES:i64=100*1024*1024+100*16;
 pub const MAX_BLOB_CHUNKS:usize=(MAX_BLOB_BYTES as usize).div_ceil(CHUNK);
 pub fn validate(kind:&str,p:&BTreeMap<u64,V>)->Result<(),Error>{
     fixed(p.get(&0).ok_or_else(invalid)?)?;
-    if kind=="blob.reserve"{fields(p,3)?;let n=counter(&p[&1])?;if !(1..=MAX_BLOB_BYTES).contains(&n){return Err(Error(StatusCode::PAYLOAD_TOO_LARGE,"blob_size"));}fixed(&p[&2])?;}
+    if kind=="blob.reserve"{fields(p,if p.get(&3)==Some(&V::Bool(true)){4}else{3})?;let n=counter(&p[&1])?;if !(1..=MAX_BLOB_BYTES).contains(&n){return Err(Error(StatusCode::PAYLOAD_TOO_LARGE,"blob_size"));}fixed(&p[&2])?;}
     else if kind=="blob.cleanup"{fields(p,if p.contains_key(&3){4}else{3})?;if let Some(n)=p.get(&3){if counter(n)?==0{return Err(invalid())}}cleanup_references(&p[&1])?;if counter(&p[&2])?==0{return Err(invalid());}}
     else if kind=="blob.abandon"||kind=="blob.reference"{fields(p,1)?;}
     else if kind=="blob.release"{fields(p,2)?;if counter(&p[&1])?==0{return Err(invalid());}}
-    else{fields(p,2)?;encrypted_message(&p[&1])?;}Ok(())
+    else{fields(p,if p.get(&2)==Some(&V::Bool(true)){3}else{2})?;encrypted_message(&p[&1])?;}Ok(())
 }
 fn cleanup_references(value:&V)->Result<Vec<i64>,Error>{
  let V::Array(values)=value else{return Err(invalid())};if values.is_empty()||values.len()>128{return Err(invalid())}
  let mut result=Vec::new();for value in values{let n=counter(value)?;if n==0||result.last().is_some_and(|prior|*prior>=n){return Err(invalid())}result.push(n);}Ok(result)
 }
-fn path(config:&Config,id:&[u8],index:usize)->Result<PathBuf,Error>{
+fn path(config:&Config,id:&[u8],index:usize,protected:bool)->Result<PathBuf,Error>{
+    if protected{return Ok(crate::lifetimes::directory(config)?.join(format!("{}-{index}.chunk",pulchra_server::security::human_id("blob_",id.try_into().map_err(|_|invalid())?))))}
     let meta=std::fs::symlink_metadata(&config.blob_dir).map_err(|_|unavailable())?;
     if !meta.is_dir()||meta.file_type().is_symlink(){return Err(unavailable());}
     let name:String=id.iter().map(|b|format!("{b:02x}")).collect();Ok(config.blob_dir.join(format!("{name}-{index}.chunk")))
@@ -37,9 +38,13 @@ pub async fn apply(tx:&Transaction<'_>,config:&Config,scope:&Vec<u8>,device:&Vec
     let id=fixed(&p[&0])?;
     if kind=="blob.reserve"{
         let length=counter(&p[&1])?;let hash=fixed(&p[&2])?;
-        if tx.execute("INSERT INTO blobs(id,scope_id,owner_device,length,ciphertext_hash) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",&[&id,scope,device,&length,&hash]).await.map_err(|_|unavailable())?!=1{return Err(conflict());}return Ok(());
+        if tx.execute("INSERT INTO blobs(id,scope_id,owner_device,length,ciphertext_hash) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",&[&id,scope,device,&length,&hash]).await.map_err(|_|unavailable())?!=1{return Err(conflict());}
+        if p.contains_key(&3){tx.execute("INSERT INTO protected_attachments(blob_id,scope_id) VALUES($1,$2)",&[&id,scope]).await.map_err(|_|unavailable())?;}
+        return Ok(());
     }
-    let row=tx.query_opt("SELECT length,ciphertext_hash,owner_device,state FROM blobs WHERE id=$1 AND scope_id=$2 FOR UPDATE",&[&id,scope]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;
+    let row=tx.query_opt("SELECT length,ciphertext_hash,owner_device,state,EXISTS(SELECT FROM protected_attachments WHERE blob_id=$1) FROM blobs WHERE id=$1 AND scope_id=$2 FOR UPDATE",&[&id,scope]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;
+    let protected:bool=row.get(4);
+    if protected && kind=="blob.reference"{return Err(forbidden())}
     if kind=="blob.cleanup"{
         if row.get::<_,String>(3)!="committed"{return Err(conflict());}
         let references=cleanup_references(&p[&1])?;
@@ -68,8 +73,9 @@ pub async fn apply(tx:&Transaction<'_>,config:&Config,scope:&Vec<u8>,device:&Vec
     let length=row.get::<_,i64>(0) as usize;let expected:Vec<u8>=row.get(1);let count=length.div_ceil(CHUNK);
     let rows=tx.query("SELECT chunk_index,ciphertext_hash FROM blob_chunks WHERE blob_id=$1 ORDER BY chunk_index LIMIT 1601",&[&id]).await.map_err(|_|unavailable())?;
     if rows.len()!=count{return Err(Error(StatusCode::CONFLICT,"upload_incomplete"));}
-    let mut paths=Vec::new();for (i,row) in rows.iter().enumerate(){if row.get::<_,i32>(0)!=i as i32{return Err(unavailable());}paths.push((path(config,&id,i)?,row.get::<_,Vec<u8>>(1)));}
+    let mut paths=Vec::new();for (i,row) in rows.iter().enumerate(){if row.get::<_,i32>(0)!=i as i32{return Err(unavailable());}paths.push((path(config,&id,i,protected)?,row.get::<_,Vec<u8>>(1)));}
     tokio::task::spawn_blocking(move||{let mut hash=Sha256::new();for (index,(file,chunk_hash)) in paths.iter().enumerate(){let bytes=read(file,(length-index*CHUNK).min(CHUNK))?;if digest(&[&bytes]).as_slice()!=chunk_hash{return Err(unavailable());}hash.update(bytes);}if hash.finalize().as_slice()!=expected{return Err(Error(StatusCode::CONFLICT,"ciphertext_hash_mismatch"));}Ok(())}).await.map_err(|_|unavailable())??;
+    if p.contains_key(&2)!=protected{return Err(invalid())}
     tx.execute("UPDATE blobs SET state='committed',source_sequence=$2 WHERE id=$1",&[&id,&sequence]).await.map_err(|_|unavailable())?;
     tx.execute("INSERT INTO blob_references(blob_id,sequence,device_id) VALUES($1,$2,$3)",&[&id,&sequence,device]).await.map_err(|_|unavailable())?;Ok(())
 }
@@ -82,10 +88,10 @@ pub async fn chunk(State(config):State<Arc<Config>>,headers:HeaderMap,Path((id,i
     let named_channel_asset:bool=tx.query_one("SELECT anonymous_only AND NOT EXISTS(SELECT 1 FROM anonymous_identities WHERE scope_id=$1 AND object_id=$2) FROM scopes WHERE id=$1",&[&scope,&id]).await.map_err(|_|unavailable())?.get(0);
     let needed=if named_channel_asset {1 | (1<<4)} else {3 | (1<<7)};
     channels::require_device(&tx,&scope,&root,&actor.identity.to_vec(),&actor.device.to_vec(),needed).await?;
-    let row=tx.query_one("SELECT length,owner_device,state FROM blobs WHERE id=$1 FOR UPDATE",&[&id]).await.map_err(|_|unavailable())?;
+    let row=tx.query_one("SELECT length,owner_device,state,EXISTS(SELECT FROM protected_attachments WHERE blob_id=$1) FROM blobs WHERE id=$1 FOR UPDATE",&[&id]).await.map_err(|_|unavailable())?;
     if row.get::<_,Vec<u8>>(1)!=actor.device{return Err(forbidden());}if row.get::<_,String>(2)!="uploading"{return Err(conflict());}
     let length=row.get::<_,i64>(0) as usize;if n*CHUNK>=length||body.len()!=(length-n*CHUNK).min(CHUNK){return Err(invalid());}
-    let hash=digest(&[&body]).to_vec();let file=path(&config,&id,n)?;let wanted=hash.clone();
+    let hash=digest(&[&body]).to_vec();let file=path(&config,&id,n,row.get(3))?;let wanted=hash.clone();
     let accepted=tx.query_opt("SELECT ciphertext_hash FROM blob_chunks WHERE blob_id=$1 AND chunk_index=$2",&[&id,&(n as i32)]).await.map_err(|_|unavailable())?;
     if accepted.as_ref().is_some_and(|r|r.get::<_,Vec<u8>>(0)!=hash){return Err(conflict());}
     let orphan=accepted.is_none();
@@ -154,11 +160,12 @@ pub async fn download(State(config):State<Arc<Config>>,headers:HeaderMap,Path((i
     }
     if tx.query_opt("SELECT 1 FROM hidden_content_files WHERE blob_id=$1 LIMIT 1",&[&id]).await.map_err(|_|unavailable())?.is_some(){return Err(forbidden())}
     if !crate::direct::visible_file(&tx,&scope,&id,crate::direct::history_start(&tx,&scope,&actor.identity.to_vec()).await?).await?{return Err(forbidden())}
-    let row=tx.query_one("SELECT length,state FROM blobs WHERE id=$1 FOR SHARE",&[&id]).await.map_err(|_|unavailable())?;
+    let row=tx.query_one("SELECT length,state,EXISTS(SELECT FROM protected_attachments WHERE blob_id=$1) FROM blobs WHERE id=$1 FOR SHARE",&[&id]).await.map_err(|_|unavailable())?;
     if row.get::<_,String>(1)!="committed"{return Err(Error(StatusCode::CONFLICT,"blob_unavailable"));}
+    crate::lifetimes::authorize_chunk(&tx,&id,&actor.identity,&actor.device,&headers).await?;
     let length=row.get::<_,i64>(0) as usize;if n*CHUNK>=length{return Err(invalid());}
     let expected:Vec<u8>=tx.query_opt("SELECT ciphertext_hash FROM blob_chunks WHERE blob_id=$1 AND chunk_index=$2",&[&id,&(n as i32)]).await.map_err(|_|unavailable())?.ok_or_else(unavailable)?.get(0);
-    let file=path(&config,&id,n)?;
+    let file=path(&config,&id,n,row.get(2))?;
     let bytes=tokio::task::spawn_blocking(move||{let bytes=read(&file,(length-n*CHUNK).min(CHUNK))?;if digest(&[&bytes]).as_slice()!=expected{return Err(unavailable());}Ok(bytes)}).await.map_err(|_|unavailable())??;
     tx.commit().await.map_err(|_|unavailable())?;
     Ok(([(axum::http::header::CONTENT_TYPE,"application/octet-stream"),(axum::http::header::CACHE_CONTROL,"no-store")],bytes))
@@ -169,14 +176,14 @@ pub async fn download(State(config):State<Arc<Config>>,headers:HeaderMap,Path((i
 /// a missing already-removed file is success; quota is released only at commit.
 pub async fn maintain(config:&Config,discarded_posts_only:bool)->Result<usize,Error>{
     let mut connection=storage::connect_ready(config).await.map_err(|_|unavailable())?;
-    let candidates=connection.client.query("SELECT id FROM blobs WHERE NOT reclaimed AND (NOT $2::boolean OR (state='deleted' AND EXISTS(SELECT 1 FROM scopes WHERE scopes.id=blobs.scope_id AND kind='post' AND deleted AND post_object IS NULL))) AND (state='deleted' OR(state='uploading' AND created_at<now()-($1::bigint*interval '1 second'))) ORDER BY created_at,id LIMIT 32",&[&(config.blob_upload_ttl_seconds as i64),&discarded_posts_only]).await.map_err(|_|unavailable())?;
+    let candidates=connection.client.query("SELECT id FROM blobs WHERE NOT reclaimed AND (NOT $2::boolean OR EXISTS(SELECT FROM protected_attachments WHERE blob_id=blobs.id) OR (state='deleted' AND EXISTS(SELECT 1 FROM scopes WHERE scopes.id=blobs.scope_id AND kind='post' AND deleted AND post_object IS NULL))) AND (state='deleted' OR(state='uploading' AND created_at<now()-($1::bigint*interval '1 second'))) ORDER BY created_at,id LIMIT 32",&[&(config.blob_upload_ttl_seconds as i64),&discarded_posts_only]).await.map_err(|_|unavailable())?;
     let mut count=0;
     for candidate in candidates{
         let id:Vec<u8>=candidate.get(0);let tx=connection.client.transaction().await.map_err(|_|unavailable())?;
-        let row=tx.query_opt("SELECT length FROM blobs WHERE id=$1 AND NOT reclaimed AND (state='deleted' OR(state='uploading' AND created_at<now()-($2::bigint*interval '1 second'))) FOR UPDATE",&[&id,&(config.blob_upload_ttl_seconds as i64)]).await.map_err(|_|unavailable())?;
+        let row=tx.query_opt("SELECT length,EXISTS(SELECT FROM protected_attachments WHERE blob_id=$1) FROM blobs WHERE id=$1 AND NOT reclaimed AND (state='deleted' OR(state='uploading' AND created_at<now()-($2::bigint*interval '1 second'))) FOR UPDATE",&[&id,&(config.blob_upload_ttl_seconds as i64)]).await.map_err(|_|unavailable())?;
         let Some(row)=row else{continue;};
         if tx.query_one("SELECT EXISTS(SELECT 1 FROM blob_references WHERE blob_id=$1 AND active)",&[&id]).await.map_err(|_|unavailable())?.get::<_,bool>(0){continue;}
-        let mut paths=Vec::new();for n in 0..(row.get::<_,i64>(0) as usize).div_ceil(CHUNK){paths.push(path(config,&id,n)?);}
+        let mut paths=Vec::new();for n in 0..(row.get::<_,i64>(0) as usize).div_ceil(CHUNK){paths.push(path(config,&id,n,row.get(1))?);}
         tokio::task::spawn_blocking(move||{for file in paths{match std::fs::symlink_metadata(&file){
             Ok(meta)=>{if !meta.is_file()||meta.file_type().is_symlink(){return Err(unavailable());}std::fs::remove_file(&file).map_err(|_|unavailable())?;},
             Err(error) if error.kind()==std::io::ErrorKind::NotFound=>{},Err(_)=>return Err(unavailable()),

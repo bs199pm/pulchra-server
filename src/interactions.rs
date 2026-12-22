@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value,json};
 use base64::{Engine,engine::general_purpose::STANDARD};
 pub fn validate(kind:&str,p:&BTreeMap<u64,V>)->Result<(),Error>{match kind{
-    "message.reply"=>{fields(p,if p.contains_key(&2){3}else{2})?;fixed(&p[&0])?;encrypted_message(&p[&1])?;objects::attachment_ids(p.get(&2))?;},
+    "message.reply"=>{crate::lifetimes::validate(p,1)?;fixed(&p[&0])?;encrypted_message(&p[&1])?;objects::attachment_ids(p.get(&2))?;},
     "message.react"=>{fields(p,5)?;fixed(&p[&0])?;fixed(&p[&1])?;counter(&p[&2])?;if !matches!(p[&3],V::Bool(_)){return Err(invalid());}encrypted_message(&p[&4])?;},
     "message.react-cleanup"=>{fields(p,if p.contains_key(&6){7}else{6})?;if let Some(n)=p.get(&6){if counter(n)?==0{return Err(invalid())}}fixed(&p[&0])?;fixed(&p[&1])?;fixed(&p[&4])?;if counter(&p[&2])?==0||!(1..=100).contains(&counter(&p[&3])?)||counter(&p[&5])?==0{return Err(invalid());}},
     "message.pin"=>{fields(p,3)?;fixed(&p[&0])?;counter(&p[&1])?;if !matches!(p[&2],V::Bool(_)){return Err(invalid());}},_=>return Err(invalid()),}Ok(())}

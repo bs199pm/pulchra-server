@@ -152,7 +152,7 @@ async fn request(State(s): State<Arc<Service>>, bytes: Bytes) -> Result<Response
     for (name, value) in head.headers {
         if !matches!(
             name.as_str(),
-            "content-type" | "authorization" | "x-pulchra-member-dates" | "x-pulchra-enrollment"
+            "content-type" | "authorization" | "x-pulchra-member-dates" | "x-pulchra-enrollment" | "pulchra-gallery"
         ) {
             return Err(BAD);
         }

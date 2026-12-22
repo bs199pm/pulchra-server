@@ -44,6 +44,7 @@ mod ownership;
 mod departure;
 mod deletion;
 mod blobs;
+mod lifetimes;
 mod profiles;
 mod contributions;
 mod social;
@@ -98,6 +99,14 @@ async fn run() -> Result<(), &'static str> {
         }
         if config.gifs.is_none(){eprintln!("GIF discovery disabled: KLIPY verification failed");}
     }
+    lifetimes::drain(&config).await.map_err(|_|"message expiration unavailable")?;
+    let expiry_config=config.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            if lifetimes::drain(&expiry_config).await.is_err(){eprintln!("Message expiration will retry");}
+        }
+    });
     let changes=change_stream::start(config.clone());
     let media=media_transport::Service::start(config.media.as_ref()).await?;
     // Each address forwarding to this running server can answer the same fresh challenge.
@@ -181,6 +190,7 @@ async fn run() -> Result<(), &'static str> {
         .route("/v1/scopes/{scope}/key-package",get(conversations::key_package))
         .route("/v1/scopes/{scope}/events",get(conversations::events))
         .route("/v1/scopes/{scope}/objects/{object}",get(objects::get))
+        .route("/v1/scopes/{scope}/objects/{object}/gallery",post(lifetimes::gallery))
         .route("/v1/scopes/{scope}/objects/{object}/reactions",get(interactions::reactions))
         .route("/v1/scopes/{scope}/pins",get(interactions::pins))
         .route("/v1/scopes/{scope}/channels",get(channels::list))

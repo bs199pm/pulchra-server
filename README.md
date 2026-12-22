@@ -4,6 +4,14 @@ The server behind Pulchra, an experimental communication platform. It manages ac
 
 **Experimental software. Use at your own risk.** Expect bugs, breaking changes, and possible data loss. Security and reliability are not guaranteed.
 
+### Disappearing message storage
+
+Apply migration 0016 and upgrade hosts and clients together before enabling timed messages or view-once galleries. Older readers cannot interpret these signed events.
+
+The service needs write access to a private sibling of `blob_dir`. For example, with `/srv/pulchra/blobs` it uses `/srv/pulchra/blobs.expiring`. Keep this directory on persistent storage across service restarts. **Exclude it from all backups, volume snapshots and restore jobs.** This directory contains encrypted timed message bodies and protected attachment chunks, including view-once uploads. Restoring the database and ordinary blobs alone cannot reconstruct those bytes. Restoring a machine snapshot that includes this directory can recover content and roll back session state.
+
+Use an empty protected directory when recovering from backup. Previously protected attachments and timed bodies will be unavailable even if their timers had time left. A normal restart keeps the directory and original deadlines. Expired bodies are removed at startup and during service operation. The signed event sequence, ciphertext digests and lifetime metadata remain for synchronization.
+
 ## Downloads
 
 | Platform | Architecture | Download |
