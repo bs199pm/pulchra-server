@@ -27,17 +27,13 @@ fn window(durations: &[V]) -> Result<i64, Error> {
     let mut total = 0i64;
     for duration in durations {
         let ms = counter(duration)?;
-        let viewing_ms = if ms == 0 {
-            30_000
-        } else {
-            ms.checked_add(VIDEO_GRACE_MS).ok_or_else(invalid)?
-        };
+        let viewing_ms = ms.checked_add(VIDEO_GRACE_MS).ok_or_else(invalid)?.max(30_000);
         total = total.checked_add(viewing_ms).ok_or_else(invalid)?;
     }
     if total > 9_000_000_000_000_000 {
         return Err(invalid());
     }
-    Ok(total.max(30_000))
+    Ok(total)
 }
 
 pub fn validate(p: &BTreeMap<u64, V>, offset: u64) -> Result<(), Error> {
@@ -379,9 +375,10 @@ mod tests {
         let image = V::Unsigned(0);
         assert_eq!(
             window(&[image.clone(), image, V::Unsigned(5001), V::Unsigned(60_000)]).ok(),
-            Some(135_001)
+            Some(155_000)
         );
         assert_eq!(window(&[V::Unsigned(1000)]).ok(), Some(30000));
+        assert_eq!(window(&[V::Unsigned(2000), V::Unsigned(4000)]).ok(), Some(60_000));
         assert!(window(&[]).is_err());
         assert!(window(&[V::Unsigned(u64::MAX)]).is_err());
     }
