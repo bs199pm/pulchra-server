@@ -252,7 +252,7 @@ pub async fn apply(tx:&Transaction<'_>,scope:&Vec<u8>,root:&Vec<u8>,actor:&Vec<u
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Page{after:u32,limit:u32}
+pub(crate) struct Page{after:u32,limit:u32,#[serde(default)] unread:bool}
 /// A current UI hint, never an authorization token. Mutations still evaluate
 /// current membership, device access and permissions under their own locks.
 #[derive(Deserialize, Default)]
@@ -295,16 +295,32 @@ pub async fn list(State(config):State<Arc<Config>>,headers:HeaderMap,Path(root):
              OR EXISTS(SELECT 1 FROM report_readers r WHERE r.case_id=d.id AND r.identity_id=$2)
              OR (d.id IS NULL AND EXISTS(SELECT 1 FROM channel_overwrites o WHERE o.scope_id=s.id AND o.subject_kind=2 AND o.subject_id=$2 AND o.pending_view AND (o.allow_bits & 1)=1)))
         ORDER BY s.id OFFSET $3 LIMIT $4",&[&root,&identity,&i64::from(page.after),&i64::from(page.limit)]).await.map_err(|_|unavailable())?;
-    let scanned=rows.len();let mut channels=Vec::new();
-    for row in rows{let scope:Vec<u8>=row.get(0);lock(&tx,&scope,false).await?;
-        if row.get::<_,bool>(6){
-            let bytes:[u8;32]=scope.try_into().map_err(|_|unavailable())?;
-            channels.push(json!({"scope":human_id("scope_",&bytes),"pendingGrant":true}));
-            continue;
+    let scanned=rows.len();
+    // Pipeline the bounded page on one transaction. Keep per-channel authorization
+    // and the original scan order, including gaps left by denied channels.
+    let checks=rows.into_iter().map(|row| {
+        let (tx,root,identity,actor)=(&tx,&root,&identity,&actor);
+        async move {
+            let scope:Vec<u8>=row.get(0);
+            lock(tx,&scope,false).await?;
+            if row.get::<_,bool>(6){
+                let bytes:[u8;32]=scope.try_into().map_err(|_|unavailable())?;
+                return Ok(Some(json!({"scope":human_id("scope_",&bytes),"pendingGrant":true})));
+            }
+            let permissions=match require_inner(tx,&scope,root,identity,Some(&actor.device.to_vec()),p::VIEW).await {Err(Error(status,_)) if status==axum::http::StatusCode::FORBIDDEN=>return Ok(None),Err(error)=>return Err(error),Ok(Some(bits))=>bits,Ok(None)=>effective(tx,&scope,root,identity).await?.0};
+            let bytes:[u8;32]=scope.as_slice().try_into().map_err(|_|unavailable())?;
+            let mut item=json!({"scope":human_id("scope_",&bytes),"permissions":permissions,"metadata":STANDARD.encode(row.get::<_,Vec<u8>>(1)),"revision":row.get::<_,i64>(2).to_string(),"keyEpoch":row.get::<_,i64>(3).to_string(),"groupId":row.get::<_,Option<Vec<u8>>>(4).map(|id|format!("cg_{}",id.iter().map(|b|format!("{b:02x}")).collect::<String>())),"position":row.get::<_,i32>(5)});
+            if page.unread {
+                // Same audience and device checks as the standalone read-state request.
+                let range=tx.query_one("SELECT retained_after,committed_sequence FROM scopes WHERE id=$1",&[&scope]).await.map_err(|_|unavailable())?;
+                item["readState"]=crate::read_state::read_response(tx,&scope,identity).await?;
+                item["retainedAfter"]=json!(range.get::<_,i64>(0).to_string());
+                item["head"]=json!(range.get::<_,i64>(1).to_string());
+            }
+            Ok::<_,Error>(Some(item))
         }
-        let permissions=match require_inner(&tx,&scope,&root,&identity,Some(&actor.device.to_vec()),p::VIEW).await {Err(Error(status,_)) if status==axum::http::StatusCode::FORBIDDEN=>continue,Err(error)=>return Err(error),Ok(Some(bits))=>bits,Ok(None)=>effective(&tx,&scope,&root,&identity).await?.0};
-        let bytes:[u8;32]=scope.try_into().map_err(|_|unavailable())?;
-        channels.push(json!({"scope":human_id("scope_",&bytes),"permissions":permissions,"metadata":STANDARD.encode(row.get::<_,Vec<u8>>(1)),"revision":row.get::<_,i64>(2).to_string(),"keyEpoch":row.get::<_,i64>(3).to_string(),"groupId":row.get::<_,Option<Vec<u8>>>(4).map(|id|format!("cg_{}",id.iter().map(|b|format!("{b:02x}")).collect::<String>())),"position":row.get::<_,i32>(5)}));}
+    });
+    let channels:Vec<_>=futures_util::future::try_join_all(checks).await?.into_iter().flatten().collect();
     tx.commit().await.map_err(|_|unavailable())?;
     Ok(Json(json!({"channels":channels,"next":page.after+scanned as u32,"hasMore":scanned==page.limit as usize,"rescanOnChange":true})))
 }

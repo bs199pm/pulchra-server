@@ -102,13 +102,19 @@ pub async fn summary_state(State(config):State<Arc<Config>>,headers:HeaderMap,Pa
  if root!=scope||tx.query_one("SELECT kind FROM scopes WHERE id=$1",&[&scope]).await.map_err(|_|unavailable())?.get::<_,String>(0)!="community"{return Err(forbidden())}
  channels::require_device(&tx,&scope,&root,&identity,&device,permissions::VIEW).await?;
  let children=tx.query("SELECT id FROM scopes s WHERE parent_id=$1 AND NOT deleted AND kind<>'bot_private' AND (NOT private OR EXISTS(SELECT 1 FROM channel_audience a WHERE a.scope_id=s.id AND a.identity_id=$2)) ORDER BY id LIMIT 65",&[&scope,&identity]).await.map_err(|_|unavailable())?;
- let more=children.len()>64;let mut ids=vec![scope.clone()];ids.extend(children.into_iter().take(64).map(|r|r.get::<_,Vec<u8>>(0)));let mut streams=Vec::new();
- for child in ids{
-  if child!=scope{channels::lock(&tx,&child,false).await?;match channels::require_device(&tx,&child,&root,&identity,&device,permissions::VIEW).await{Ok(())=>(),Err(e) if e.0==StatusCode::FORBIDDEN=>continue,Err(e)=>return Err(e)}}
+ let more=children.len()>64;let mut ids=vec![scope.clone()];ids.extend(children.into_iter().take(64).map(|r|r.get::<_,Vec<u8>>(0)));
+ // Pipeline the bounded unread snapshot on this transaction. The parent
+ // must remain first and denied child IDs must never reach the caller.
+ let reads=ids.into_iter().map(|child|{
+  let (tx,scope,root,identity,device)=(&tx,&scope,&root,&identity,&device);
+  async move {
+  if &child!=scope{channels::lock(tx,&child,false).await?;match channels::require_device(tx,&child,root,identity,device,permissions::VIEW).await{Ok(())=>(),Err(e) if e.0==StatusCode::FORBIDDEN=>return Ok(None),Err(e)=>return Err(e)}}
   let head:i64=tx.query_one("SELECT committed_sequence FROM scopes WHERE id=$1",&[&child]).await.map_err(|_|unavailable())?.get(0);
-  let state=crate::read_state::read_response(&tx,&child,&identity).await?;
-  streams.push(json!({"scopeId":human_id("scope_",child.as_slice().try_into().map_err(|_|unavailable())?),"head":head.to_string(),"readState":state}));
- }
+  let state=crate::read_state::read_response(tx,&child,identity).await?;
+  Ok::<_,Error>(Some(json!({"scopeId":human_id("scope_",child.as_slice().try_into().map_err(|_|unavailable())?),"head":head.to_string(),"readState":state})))
+  }
+ });
+ let streams:Vec<_>=futures_util::future::try_join_all(reads).await?.into_iter().flatten().collect();
  tx.commit().await.map_err(|_|unavailable())?;Ok(Json(json!({"scopeId":id,"streams":streams,"hasMoreScopes":more})))
 }
 
