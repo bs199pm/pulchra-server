@@ -212,7 +212,7 @@ pub(crate) async fn apply_operation(config:&Config,headers:&HeaderMap,request:En
     if !retried&&catalog_asset{crate::community_emojis::apply(&tx,&scope,kind,payload,receipt.sequence).await?;}
     if !retried&&kind=="offence.publish"{crate::community_offences::apply(&tx,&scope,payload,receipt.sequence).await?;}
     if !retried&&kind.starts_with("rules."){crate::community_rules::apply(&tx,&scope,&identity,&operation,kind,payload,receipt.sequence,receipt.epoch).await?;}
-    if !retried&&kind=="message.append"{crate::posts::publish(&tx,&scope,&operation).await?;}
+    if !retried&&kind=="message.append"{crate::posts::publish(&tx,&scope,&operation,receipt.sequence,payload).await?;}
     if !retried&&kind=="message.append"{if let Some(ids)=crate::objects::attachment_ids(payload.get(&1))?{crate::objects::attachments(&tx,&scope,&root,&operation,&identity,&input.device,receipt.sequence,&ids,false).await?;}}
     if !retried&&matches!(kind.as_str(),"message.edit"|"message.delete"){crate::objects::apply(&tx,&scope,&root,&identity,&input.device,kind,payload,receipt.sequence).await?;}
     if !retried&&matches!(kind.as_str(),"message.reply"|"message.react"|"message.pin"){crate::interactions::apply(&tx,&scope,&root,&identity,&input.device,&operation,kind,payload,receipt.sequence).await?;}

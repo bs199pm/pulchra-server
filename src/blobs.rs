@@ -176,7 +176,21 @@ pub async fn download(State(config):State<Arc<Config>>,headers:HeaderMap,Path((i
 /// a missing already-removed file is success; quota is released only at commit.
 pub async fn maintain(config:&Config,discarded_posts_only:bool)->Result<usize,Error>{
     let mut connection=storage::connect_ready(config).await.map_err(|_|unavailable())?;
-    let candidates=connection.client.query("SELECT id FROM blobs WHERE NOT reclaimed AND (NOT $2::boolean OR EXISTS(SELECT FROM protected_attachments WHERE blob_id=blobs.id) OR (state='deleted' AND EXISTS(SELECT 1 FROM scopes WHERE scopes.id=blobs.scope_id AND kind='post' AND deleted AND post_object IS NULL))) AND (state='deleted' OR(state='uploading' AND created_at<now()-($1::bigint*interval '1 second'))) ORDER BY created_at,id LIMIT 32",&[&(config.blob_upload_ttl_seconds as i64),&discarded_posts_only]).await.map_err(|_|unavailable())?;
+    // Reads reject expired stories immediately. Retire their public copies and
+    // media references in small batches before the normal blob reclamation pass.
+    connection.client.batch_execute("WITH expired AS (
+        UPDATE scopes SET deleted=true WHERE id IN (
+          SELECT id FROM scopes WHERE is_story AND NOT deleted
+            AND story_expires_at_ms<=floor(extract(epoch FROM statement_timestamp())*1000)::bigint
+          ORDER BY story_expires_at_ms LIMIT 32 FOR UPDATE SKIP LOCKED
+        ) RETURNING id
+      ), copies AS (
+        UPDATE content_objects SET public_post_copy=NULL,public_post_sequence=NULL WHERE scope_id IN (SELECT id FROM expired)
+      ), retired AS (
+        UPDATE blobs SET state='deleted',source_sequence=NULL WHERE scope_id IN (SELECT id FROM expired) AND NOT reclaimed RETURNING id
+      )
+      UPDATE blob_references SET active=false WHERE active AND blob_id IN (SELECT id FROM retired)").await.map_err(|_|unavailable())?;
+    let candidates=connection.client.query("SELECT id FROM blobs WHERE NOT reclaimed AND (NOT $2::boolean OR EXISTS(SELECT FROM protected_attachments WHERE blob_id=blobs.id) OR (state='deleted' AND EXISTS(SELECT 1 FROM scopes WHERE scopes.id=blobs.scope_id AND kind='post' AND deleted AND (post_object IS NULL OR is_story)))) AND (state='deleted' OR(state='uploading' AND created_at<now()-($1::bigint*interval '1 second'))) ORDER BY created_at,id LIMIT 32",&[&(config.blob_upload_ttl_seconds as i64),&discarded_posts_only]).await.map_err(|_|unavailable())?;
     let mut count=0;
     for candidate in candidates{
         let id:Vec<u8>=candidate.get(0);let tx=connection.client.transaction().await.map_err(|_|unavailable())?;

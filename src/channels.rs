@@ -35,7 +35,7 @@ pub async fn lock(tx:&Transaction<'_>,scope:&Vec<u8>,write:bool)->Result<Vec<u8>
     if let Some(parent)=&parent {tx.query_one("SELECT id FROM scopes WHERE id=$1 FOR SHARE",&[parent]).await.map_err(|_|unavailable())?;}
     tx.query_one(if write{"SELECT id FROM scopes WHERE id=$1 FOR UPDATE"}else{"SELECT id FROM scopes WHERE id=$1 FOR SHARE"},&[scope]).await.map_err(|_|unavailable())?;
     let root=parent.unwrap_or_else(||scope.clone());
-    if tx.query_one("SELECT EXISTS(SELECT 1 FROM scopes WHERE (id=$1 OR id=$2) AND deleted)",&[scope,&root]).await.map_err(|_|unavailable())?.get::<_,bool>(0){return Err(Error(axum::http::StatusCode::GONE,"scope_deleted"));}
+    if tx.query_one("SELECT EXISTS(SELECT 1 FROM scopes WHERE (id=$1 OR id=$2) AND (deleted OR story_expires_at_ms<=floor(extract(epoch FROM statement_timestamp())*1000)::bigint))",&[scope,&root]).await.map_err(|_|unavailable())?.get::<_,bool>(0){return Err(Error(axum::http::StatusCode::GONE,"scope_deleted"));}
     Ok(root)
 }
 
