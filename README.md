@@ -16,9 +16,9 @@ Use an empty protected directory when recovering from backup. Previously protect
 
 | Platform | Architecture | Download |
 | :--- | :--- | :--- |
-| ![](docs/downloads/windows.png) **Windows** | Intel / AMD x64 | [Windows installer (.exe)](https://github.com/bs199pm/pulchra-server/releases/download/v0.1.44/pulchra-server-0.1.44-windows-x86_64-setup.exe) |
-| ![](docs/downloads/macos.png) **macOS** | Apple silicon | [Mac archive (.tar.gz)](https://github.com/bs199pm/pulchra-server/releases/download/v0.1.44/pulchra-server-0.1.44-macos-arm64.tar.gz) |
-| ![](docs/downloads/linux.png) **Linux** | Intel / AMD x64 | [Linux archive (.tar.gz)](https://github.com/bs199pm/pulchra-server/releases/download/v0.1.44/pulchra-server-0.1.44-linux-x86_64.tar.gz) |
+| ![](docs/downloads/windows.png) **Windows** | Intel / AMD x64 | [Windows installer (.exe)](https://github.com/bs199pm/pulchra-server/releases/download/v0.1.45/pulchra-server-0.1.45-windows-x86_64-setup.exe) |
+| ![](docs/downloads/macos.png) **macOS** | Apple silicon | [Mac archive (.tar.gz)](https://github.com/bs199pm/pulchra-server/releases/download/v0.1.45/pulchra-server-0.1.45-macos-arm64.tar.gz) |
+| ![](docs/downloads/linux.png) **Linux** | Intel / AMD x64 | [Linux archive (.tar.gz)](https://github.com/bs199pm/pulchra-server/releases/download/v0.1.45/pulchra-server-0.1.45-linux-x86_64.tar.gz) |
 
 [Latest release and signatures](https://github.com/bs199pm/pulchra-server/releases/latest)
 
