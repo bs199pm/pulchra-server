@@ -14,6 +14,31 @@ fn forbidden()->Error {Error(StatusCode::FORBIDDEN,"forbidden")}
 fn conflict()->Error {Error(StatusCode::CONFLICT,"conflict")}
 fn fixed(v:&V)->Result<Vec<u8>,Error> {match v {V::Bytes(v) if v.len()==32=>Ok(v.clone()),_=>Err(invalid())}}
 
+pub(crate) async fn community_destination(State(config):State<Arc<Config>>,headers:HeaderMap,Json(request):Json<Offer>)->Result<StatusCode,Error>{
+    let record=auth::bytes(&request.record,None)?;
+    let ed=auth::bytes(&request.ed25519,Some(64))?;
+    let ml=auth::bytes(&request.ml_dsa65,Some(3309))?;
+    let V::Array(v)=decode(&record,DecodeLimits::bounded(4096)).map_err(|_|invalid())? else{return Err(invalid())};
+    if v.len()!=8||v[0]!=V::Text("pulchra:community-destination:v1".into())||v[1]!=V::Unsigned(1)
+        ||v[2]!=V::Bytes(auth::network(&config).to_vec())||v[3]!=V::Text(config.public_origin.clone())
+        ||!matches!(&v[7],V::Bytes(b) if b.len()<=2048){return Err(invalid())}
+    let scope=fixed(&v[4])?;let device=fixed(&v[5])?;let epoch=crate::conversations::counter(&v[6])?;
+    let mut db=storage::connect_ready(&config).await.map_err(|_|unavailable())?;
+    let tx=db.client.transaction().await.map_err(|_|unavailable())?;
+    let actor=auth::authenticate(&tx,&config,&headers).await?;
+    if !actor.scopes.contains(&1)||actor.device.as_slice()!=device{return Err(forbidden())}
+    actor.signing.verify(&record,&ed,&ml).map_err(|_|auth::unauthorized())?;
+    let root=crate::channels::lock(&tx,&scope,false).await?;
+    if root!=scope{return Err(forbidden())}
+    crate::channels::require_device(&tx,&scope,&root,&actor.identity.to_vec(),&device,1).await?;
+    if tx.execute("INSERT INTO community_destinations SELECT id,$2,key_epoch,$4,$5,$6 FROM scopes
+        WHERE id=$1 AND kind='community' AND key_epoch=$3
+        ON CONFLICT(scope_id,device_id) DO UPDATE SET epoch=excluded.epoch,record=excluded.record,ed=excluded.ed,ml=excluded.ml
+        WHERE community_destinations.epoch<excluded.epoch OR community_destinations.record=excluded.record",
+        &[&scope,&device,&epoch,&record,&ed,&ml]).await.map_err(|_|unavailable())?!=1{return Err(conflict())}
+    tx.commit().await.map_err(|_|unavailable())?;
+    Ok(StatusCode::NO_CONTENT)
+}
 pub(crate) async fn publish(State(config):State<Arc<Config>>,headers:HeaderMap,request:Result<Json<Offer>,JsonRejection>)->Result<(StatusCode,Json<Value>),Error> {
     let Json(request)=request.map_err(|_|invalid())?;
     let record=auth::bytes(&request.record,None)?;let ed=auth::bytes(&request.ed25519,Some(64))?;let ml=auth::bytes(&request.ml_dsa65,Some(3309))?;

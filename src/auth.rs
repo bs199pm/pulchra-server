@@ -46,12 +46,12 @@ impl Proof {
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
 pub(crate) struct Enrollment {
-    username:String,
+    username:String,vault_ticket:Option<String>,
     version:u32,challenge_id:String,root_ed:String,root_ml:String,certificate:String,root_proof:Proof,device_proof:Proof,
 }
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
-pub(crate) struct SessionRequest { version:u32,challenge_id:String,identity_id:String,device_id:String,proof:Proof }
+pub(crate) struct SessionRequest { resume_ticket:Option<String>,version:u32,challenge_id:String,identity_id:String,device_id:String,proof:Proof }
 
 pub(crate) async fn challenge(State(config):State<Arc<Config>>,request:Result<Json<ChallengeRequest>,JsonRejection>)->Result<Json<Value>,Error> {
     let Json(request)=request.map_err(|_|invalid())?;
@@ -107,6 +107,22 @@ pub(crate) async fn enroll(State(config):State<Arc<Config>>,request:Result<Json<
     request.device_proof.verify(&validated.signing,&input)?;
     let identity=validated.identity.to_vec();let device=validated.device.to_vec();
     lock_username(&tx,username).await?;
+    if let Some(ticket)=request.vault_ticket {
+        let hash=digest(&[&bytes(&ticket,Some(32))?]).to_vec();
+        tx.query_opt("SELECT id FROM accounts WHERE id=$1 AND username=$2 AND active AND root_ed=$3 AND root_ml=$4 FOR UPDATE",
+            &[&identity,username,&root.ed(),&root.ml()]).await.map_err(|_|unavailable())?.ok_or_else(unauthorized)?;
+        if tx.execute("UPDATE vault_logins l SET consumed=true FROM account_vaults b WHERE b.identity_id=$1 AND l.generation=b.generation
+           AND l.ticket_hash=$2 AND l.expires>$3 AND l.exchange IS NULL AND l.destination IS NOT NULL AND NOT l.consumed
+           AND (b.wrapped IS NOT NULL OR (l.approval IS NOT NULL AND EXISTS(SELECT 1 FROM devices d WHERE d.id=l.approved_by AND d.active AND d.identity_id=$1)))",
+           &[&identity,&hash,&now()?]).await.map_err(|_|unavailable())?!=1{return Err(unauthorized())}
+        if tx.query_one("SELECT count(*) FROM devices WHERE identity_id=$1",&[&identity]).await.map_err(|_|unavailable())?.get::<_,i64>(0)>=100{return Err(invalid())}
+        tx.execute("INSERT INTO devices(id,identity_id,certificate) VALUES($1,$2,$3)",&[&device,&identity,&certificate]).await.map_err(|_|unavailable())?;
+        tx.execute("UPDATE account_control SET revision=revision+1 WHERE identity_id=$1",&[&identity]).await.map_err(|_|unavailable())?;
+        crate::history::queue_identity(&tx,&identity).await?;
+        tx.execute("DELETE FROM auth_challenges WHERE id=$1",&[&challenge]).await.map_err(|_|unavailable())?;
+        tx.commit().await.map_err(|_|unavailable())?;
+        return Ok((StatusCode::CREATED,Json(json!({"identityId":human_id("pid_",&validated.identity),"deviceId":human_id("pdev_",&validated.device)}))))
+    }
     let inserted=tx.execute("WITH fresh AS (
         INSERT INTO signing_identities(id,root_ed,root_ml) VALUES($1,$2,$3)
         ON CONFLICT(id) DO NOTHING RETURNING id)
@@ -137,13 +153,20 @@ pub(crate) async fn session(State(config):State<Arc<Config>>,request:Result<Json
     let challenge=bytes(&request.challenge_id,Some(32))?;
     let mut connection=storage::connect_ready(&config).await.map_err(|_|unavailable())?;
     let tx=connection.client.transaction().await.map_err(|_|unavailable())?;
-    let row=tx.query_opt("SELECT a.root_ed,a.root_ml,d.certificate FROM accounts a JOIN devices d ON a.id=d.identity_id WHERE a.id=$1 AND d.id=$2 AND a.active AND d.active FOR SHARE OF a,d",&[&identity,&device])
+    let row=tx.query_opt("SELECT a.root_ed,a.root_ml,d.certificate,d.signed_out FROM accounts a JOIN devices d ON a.id=d.identity_id WHERE a.id=$1 AND d.id=$2 AND a.active AND d.active FOR SHARE OF a,d",&[&identity,&device])
         .await.map_err(|_|unavailable())?.ok_or_else(unauthorized)?;
     let root=PublicKey::new(&row.get::<_,Vec<u8>>(0),&row.get::<_,Vec<u8>>(1)).map_err(|_|unavailable())?;
     let certificate:Vec<u8>=row.get(2);
     let validated=verify_certificate(&certificate,&root,&network(&config)).map_err(|_|unavailable())?;
     let input=proof_input(&tx,&config,&challenge,"session",&identity,&device,&certificate).await?;
     request.proof.verify(&validated.signing,&input)?;
+    if row.get::<_,bool>(3) {
+        let Some(ticket)=request.resume_ticket else{return Err(Error(StatusCode::LOCKED,"signed_out"))};
+        let hash=digest(&[&bytes(&ticket,Some(32))?]).to_vec();
+        let changed=tx.execute("UPDATE vault_logins l SET consumed=true FROM account_vaults b WHERE l.generation=b.generation AND b.identity_id=$1 AND l.resume_device=$2 AND l.ticket_hash=$3 AND NOT l.consumed AND l.expires>$4",&[&identity,&device,&hash,&now()?]).await.map_err(|_|unavailable())?;
+        if changed!=1{return Err(unauthorized())}
+        tx.execute("UPDATE devices SET signed_out=false WHERE id=$1",&[&device]).await.map_err(|_|unavailable())?;
+    }
     // Serialize only session issuance for this device; account/device locks remain shared.
     let lock=i64::from_be_bytes(digest(&[b"session-limit",&device])[..8].try_into().map_err(|_|unavailable())?);
     tx.execute("SELECT pg_advisory_xact_lock($1)",&[&lock]).await.map_err(|_|unavailable())?;

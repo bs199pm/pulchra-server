@@ -37,7 +37,12 @@ struct Service {
 }
 
 fn load(dir: &Path) -> std::io::Result<SigningKey<MlDsa87>> {
-    let path = dir.join("server-identity-v1.seed");
+    let seed=private_seed(dir,"server-identity-v1.seed")?;
+    Ok(SigningKey::from_seed((&*seed).into()))
+}
+
+pub(crate) fn private_seed(dir:&Path,name:&str)->std::io::Result<Zeroizing<[u8;32]>> {
+    let path = dir.join(name);
     let mut seed = Zeroizing::new([0u8; 32]);
     match std::fs::File::open(&path) {
         Ok(mut file) => {
@@ -58,7 +63,7 @@ fn load(dir: &Path) -> std::io::Result<SigningKey<MlDsa87>> {
         }
         Err(e) => return Err(e),
     }
-    Ok(SigningKey::from_seed((&*seed).into()))
+    Ok(seed)
 }
 
 pub fn attach(app: Router, dir: &Path) -> Result<Router, &'static str> {
@@ -82,7 +87,8 @@ pub fn attach(app: Router, dir: &Path) -> Result<Router, &'static str> {
         )
         .route(
             "/v1/route/request",
-            post(request).layer(DefaultBodyLimit::max(1024 * 1024 + 16384)),
+            // Match the encrypted account catalog envelope. Inner routes retain their own limits.
+            post(request).layer(DefaultBodyLimit::max(16 * 1024 * 1024 + 16384 + 48)),
         )
         .with_state(service);
     Ok(app.merge(routes))
@@ -145,6 +151,9 @@ async fn request(State(s): State<Arc<Service>>, bytes: Bytes) -> Result<Response
     let head: Head = serde_json::from_slice(&clear[..split]).map_err(|_| BAD)?;
     if !head.path.starts_with("/v1/") || !matches!(head.method.as_str(), "POST" | "GET" | "PUT") {
         return Err(BAD);
+    }
+    if head.path != "/v1/account/vault" && clear.len() > 1024 * 1024 + 16384 {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     let mut builder = Request::builder()
         .method(head.method.as_str())

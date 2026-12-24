@@ -187,7 +187,7 @@ pub(crate) async fn apply_operation(config:&Config,headers:&HeaderMap,request:En
     } else if kind!="community.appearance"&&kind!="offence.publish"&&!kind.starts_with("group.")&&!catalog_asset&&!kind.starts_with("rules.")&&!kind.starts_with("channel.")&&!kind.starts_with("message.")&&kind!="member.remove"&&kind!="member.unban"&&kind!="member.leave"&&!matches!(kind.as_str(),"command.invoke"|"command.interact")&&kind!="bot.accept"&&kind!="dm.accept"&&kind!="dm.ignore"&&kind!="profile-chat.join"&&kind!="post.join"&&kind!="post.share"&&kind!="source.register"&&!kind.starts_with("blob.")&&!kind.starts_with("key.")&&!(kind=="owner.transfer"&&retried)&&membership.get::<_,String>(0)!="owner" { return Err(forbidden()); }
     let recipient=tx.query_opt("SELECT d.id FROM devices d JOIN accounts a ON a.id=d.identity_id WHERE d.id=$1 AND a.id=$2 AND d.active AND a.active FOR SHARE OF a,d",&[&recipient_device,&recipient_identity]).await.map_err(|_|unavailable())?;
     if recipient.is_none() { return Err(forbidden()); }
-    if (kind=="message.append"||kind=="message.reply"||kind=="message.react"||kind=="blob.commit")&&tx.query_opt("SELECT device_id FROM recipient_packages WHERE scope_id=$1 AND device_id=$2 AND key_epoch=$3",&[&scope,&device,&epoch]).await.map_err(|_|unavailable())?.is_none(){return Err(Error(StatusCode::CONFLICT,"key_grant_pending"));}
+    if (kind=="message.append"||kind=="message.reply"||kind=="message.react"||kind=="blob.commit")&&tx.query_opt("SELECT 1 WHERE has_channel_package($1,$2,$3)",&[&scope,&device,&epoch]).await.map_err(|_|unavailable())?.is_none(){return Err(Error(StatusCode::CONFLICT,"key_grant_pending"));}
     if matches!(kind.as_str(),"message.displayed"|"message.dismiss"){crate::bot_commands::action_gate(&tx,&scope,&root,&identity,&device,kind,payload).await?;}
     if !retried&&matches!(kind.as_str(),"message.append"|"message.reply"){crate::channels::message_cooldown(&tx,&scope,&root,&identity).await?;}
     // Asset operations bind to the encryption epoch. Their transaction checks current access.
@@ -218,6 +218,22 @@ pub(crate) async fn apply_operation(config:&Config,headers:&HeaderMap,request:En
     if !retried&&matches!(kind.as_str(),"message.reply"|"message.react"|"message.pin"){crate::interactions::apply(&tx,&scope,&root,&identity,&input.device,&operation,kind,payload,receipt.sequence).await?;}
     if !retried&&kind=="message.react-cleanup"{crate::interactions::cleanup(&tx,&scope,payload,receipt.sequence).await?;}
     if !retried&&kind.starts_with("blob."){crate::blobs::apply(&tx,&config,&scope,&input.device,kind,payload,receipt.sequence).await?;}
+    if !retried && kind=="key.provision" {
+        if let V::Bytes(package)=&payload[&2] && package.starts_with(b"PCK1") {
+            if scope!=root || package.len()<=20{return Err(invalid())}
+            let removal=i64::from_be_bytes(package[4..12].try_into().map_err(|_|invalid())?);
+            let from=i64::from_be_bytes(package[12..20].try_into().map_err(|_|invalid())?);
+            if from<1||from>=receipt.epoch{return Err(invalid())}
+            let row=tx.query_opt("SELECT e.record FROM recipient_packages p
+                JOIN events e ON e.scope_id=p.scope_id AND e.sequence=p.sequence
+                JOIN community_destinations d ON d.scope_id=p.scope_id AND d.device_id=$5 AND d.epoch=$6
+                WHERE p.scope_id=$1 AND p.device_id=$2 AND p.key_epoch=$3 AND p.sequence=$4",
+                &[&scope,&input.device,&receipt.epoch,&removal,&recipient_device,&from]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;
+            let raw=row.get::<_,Option<Vec<u8>>>(0).ok_or_else(forbidden)?;
+            let V::Array(fields)=decode(&raw,DecodeLimits::bounded(65536)).map_err(|_|invalid())? else{return Err(invalid())};
+            if fields.get(7)!=Some(&V::Text("member.remove".into()))||fields.get(6)!=Some(&V::Bytes(input.device.clone())){return Err(forbidden())}
+        }
+    }
     if !retried&&kind.starts_with("key."){crate::history::apply(&tx,&scope,&root,kind,payload,receipt.sequence,receipt.epoch).await?;}
     if !retried&&kind=="message.embed-update"{crate::bot_interactions::update(&tx,&scope,&root,&identity,&input.device,payload,receipt.sequence).await?;}
     if !retried&&kind=="message.controls"{crate::bot_interactions::controls(&tx,&scope,&root,&identity,&input.device,payload,receipt.sequence).await?;}
@@ -233,6 +249,9 @@ pub(crate) async fn apply_operation(config:&Config,headers:&HeaderMap,request:En
         if kind=="member.unban"{crate::removal::unban(&tx,&scope,&identity,payload).await?;}
         if kind=="member.remove"||kind=="channel.remove"{crate::removal::apply(&tx,&scope,&root,&identity,kind,payload).await?;}
         if kind=="member.remove"{
+            if matches!(&payload[&2],V::Bytes(b) if b.starts_with(b"PCH1")){
+                crate::removal::inherit_channels(tx,&root,receipt.sequence,counter(&payload[&1])?).await?;
+            }
             crate::notifications::record(tx,&fixed(&payload[&0])?,&identity,&input.device,&operation,"community_removed").await?;
         }
         if kind.starts_with("invite."){
@@ -300,11 +319,17 @@ pub(crate) async fn key_package(State(config):State<Arc<Config>>,headers:HeaderM
         tx.execute("INSERT INTO recipient_packages(scope_id,device_id,sequence,key_epoch)
             SELECT child.id,parent.device_id,1,1 FROM scopes child
             JOIN recipient_packages parent ON parent.scope_id=child.parent_id
-            WHERE child.id=$1 AND parent.device_id=$2 AND child.key_epoch=1 AND NOT child.private
+            WHERE child.id=$1 AND parent.device_id=$2 AND NOT child.private
+              AND (child.key_epoch=1 OR EXISTS (SELECT 1 FROM channel_epochs c WHERE c.channel_id=child.id AND c.key_epoch=child.key_epoch))
               AND substring(child.community_channel_key FROM 1 FOR 8)=int8send(parent.key_epoch)
             ON CONFLICT DO NOTHING",&[&scope,&actor.device.to_vec()]).await.map_err(|_|unavailable())?;
     }
-    let row=tx.query_opt("SELECT e.record,e.ed_signature,e.ml_signature,e.sequence,p.key_epoch,CASE WHEN e.sequence=1 THEN s.community_channel_key END FROM scopes s JOIN recipient_packages p ON p.scope_id=s.id AND p.key_epoch=s.key_epoch JOIN events e ON e.scope_id=p.scope_id AND e.sequence=p.sequence WHERE s.id=$1 AND p.device_id=$2",&[&scope,&actor.device.to_vec()]).await.map_err(|_|unavailable())?;
+    let row=tx.query_opt("SELECT e.record,e.ed_signature,e.ml_signature,e.sequence,p.key_epoch,CASE WHEN e.sequence=1 THEN s.community_channel_key END FROM scopes s JOIN recipient_packages p ON p.scope_id=s.id
+        JOIN events e ON e.scope_id=p.scope_id AND e.sequence=p.sequence
+        WHERE s.id=$1 AND p.device_id=$2 AND (p.key_epoch=s.key_epoch OR
+          (p.key_epoch=1 AND p.sequence=1 AND NOT s.private AND s.community_channel_key IS NOT NULL
+           AND EXISTS (SELECT 1 FROM channel_epochs c WHERE c.channel_id=s.id AND c.key_epoch=s.key_epoch)))
+        ORDER BY p.key_epoch DESC LIMIT 1",&[&scope,&actor.device.to_vec()]).await.map_err(|_|unavailable())?;
     let Some(row)=row else{
         let mut pending=json!({"status":"pending_client_grant"});
         if let Some((sender,genesis))=crate::channels::bot_creator(&tx,&scope,&root).await?{
@@ -339,6 +364,18 @@ pub(crate) async fn events(State(config):State<Arc<Config>>,headers:HeaderMap,Pa
     crate::channels::require_device(&tx,&scope,&root,&actor.identity.to_vec(),&actor.device.to_vec(),1).await?;
     let state=tx.query_opt("SELECT committed_sequence,retained_after,revision,key_epoch,visibility_revision FROM scopes WHERE id=$1 FOR SHARE",&[&scope]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;
     let head:i64=state.get(0);let floor:i64=state.get(1);
+    let community_delivery=scope==root && tx.query_one("SELECT kind='community' AND parent_id IS NULL AND NOT EXISTS
+        (SELECT 1 FROM community_destinations d WHERE d.scope_id=s.id AND d.device_id=$2 AND d.epoch=s.key_epoch)
+        FROM scopes s WHERE id=$1",&[&scope,&actor.device.to_vec()]).await.map_err(|_|unavailable())?.get::<_,bool>(0);
+    let mut channel_epochs=Vec::new();
+    if scope!=root && state.get::<_,i64>(3)>1 {
+        for row in tx.query("SELECT key_epoch,parent_epoch,removal_sequence,boundary,revision FROM channel_epochs
+            WHERE channel_id=$1 AND boundary BETWEEN $2 AND $3 ORDER BY key_epoch LIMIT 100",
+            &[&scope,&after,&after.saturating_add(i64::from(page.limit))]).await.map_err(|_|unavailable())? {
+            let n=|i:usize|row.get::<_,i64>(i).to_string();
+            channel_epochs.push(json!({"epoch":n(0),"parentEpoch":n(1),"sequence":n(2),"boundary":n(3),"revision":n(4)}));
+        }
+    }
     if after<floor||after>head {return Err(Error(StatusCode::GONE,"resync_required"));}
     let rows=tx.query("SELECT e.sequence,e.record,e.ed_signature,e.ml_signature,e.redacted_by,e.original_digest,t.record,t.ed_signature,t.ml_signature,e.accepted_at_ms,h.object_id,l.object_id,l.expires_at_ms FROM events e
         LEFT JOIN object_versions v ON v.scope_id=e.scope_id AND v.sequence=e.sequence
@@ -395,5 +432,5 @@ pub(crate) async fn events(State(config):State<Arc<Config>>,headers:HeaderMap,Pa
     let hidden_files=tx.query("SELECT DISTINCT blob_id FROM hidden_content_files WHERE scope_id=$1 ORDER BY blob_id",&[&scope]).await.map_err(|_|unavailable())?.into_iter()
         .map(|r|{let id:[u8;32]=r.get::<_,Vec<u8>>(0).try_into().map_err(|_|unavailable())?;Ok(pulchra_server::security::human_id("blob_",&id))}).collect::<Result<Vec<_>,Error>>()?;
     tx.commit().await.map_err(|_|unavailable())?;
-    Ok(Json(json!({"hiddenPosts":hidden_posts,"visibilityRevision":state.get::<_,i64>(4).to_string(),"hiddenFiles":hidden_files,"events":events,"next":next.to_string(),"head":head.to_string(),"hasMore":next<head,"revision":state.get::<_,i64>(2).to_string(),"keyEpoch":state.get::<_,i64>(3).to_string()})))
+    Ok(Json(json!({"channelEpochs":channel_epochs,"communityDelivery":community_delivery,"hiddenPosts":hidden_posts,"visibilityRevision":state.get::<_,i64>(4).to_string(),"hiddenFiles":hidden_files,"events":events,"next":next.to_string(),"head":head.to_string(),"hasMore":next<head,"revision":state.get::<_,i64>(2).to_string(),"keyEpoch":state.get::<_,i64>(3).to_string()})))
 }

@@ -46,7 +46,27 @@ pub async fn remove_membership(tx:&Transaction<'_>,root:&Vec<u8>,target:&Vec<u8>
     Ok(())
 }
 
-/// All admission paths use this same authoritative community gate.
+/// Called under the same root lock and transaction as the membership change.
+// Synced category rules are materialized in channel_overwrites.
+pub async fn inherit_channels(tx:&Transaction<'_>,root:&Vec<u8>,sequence:i64,epoch:i64)->Result<(),Error>{
+    tx.execute("INSERT INTO channel_epochs(channel_id,key_epoch,parent_epoch,removal_sequence,boundary,revision)
+        SELECT s.id,s.key_epoch,$2,$3,s.committed_sequence,s.revision FROM scopes s
+        JOIN scopes r ON r.id=s.parent_id
+        WHERE s.parent_id=$1 AND r.kind='community' AND s.kind='community' AND NOT s.private AND NOT s.deleted
+        AND s.community_channel_key IS NOT NULL AND NOT s.anonymous_only
+        AND NOT EXISTS (SELECT 1 FROM memberships m JOIN devices d ON d.identity_id=m.identity_id AND d.active
+            JOIN accounts a ON a.id=m.identity_id AND a.active
+            WHERE m.scope_id=$1 AND NOT EXISTS (SELECT 1 FROM community_destinations dest
+                WHERE dest.scope_id=$1 AND dest.device_id=d.id))
+        AND NOT EXISTS(SELECT 1 FROM protected_role_metadata WHERE scope_id=$1 AND kind=1 AND permissions & 1=0)
+        AND NOT EXISTS(SELECT 1 FROM channel_overwrites WHERE scope_id=s.id AND deny_bits & 1<>0)
+        AND NOT EXISTS(SELECT 1 FROM report_restrictions WHERE root_id=$1 AND (channel_id IS NULL OR channel_id=s.id)
+            AND reversed_at IS NULL AND denied & 1<>0 AND (expires_at IS NULL OR expires_at>statement_timestamp()))",
+        &[root,&epoch,&sequence]).await.map_err(|_|unavailable())?;
+    Ok(())
+}
+
+// All admission paths use this same authoritative community gate.
 pub async fn require_unbanned(tx:&Transaction<'_>,scope:&Vec<u8>,identity:&Vec<u8>)->Result<(),Error>{
  if tx.query_opt("SELECT identity_id FROM member_moderation WHERE scope_id=$1 AND identity_id=$2 AND banned",&[scope,identity]).await.map_err(|_|unavailable())?.is_some(){return Err(forbidden());}Ok(())
 }

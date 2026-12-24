@@ -20,7 +20,7 @@ pub async fn list(State(config):State<Arc<Config>>,headers:HeaderMap)->Result<Js
 
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
-pub(crate) struct Revocation{record:String,ed25519:String,ml_dsa65:String,root_proof:auth::Proof}
+pub(crate) struct Revocation{ticket:Option<String>,record:String,ed25519:String,ml_dsa65:String,root_proof:auth::Proof}
 pub async fn revoke(State(config):State<Arc<Config>>,headers:HeaderMap,request:Result<Json<Revocation>,JsonRejection>)->Result<(StatusCode,Json<Value>),Error>{
     let Json(request)=request.map_err(|_|invalid())?;
     let record=auth::bytes(&request.record,None)?;let ed=auth::bytes(&request.ed25519,Some(64))?;let ml=auth::bytes(&request.ml_dsa65,Some(3309))?;
@@ -42,6 +42,10 @@ pub async fn revoke(State(config):State<Arc<Config>>,headers:HeaderMap,request:R
         let response=result(prior.get(1));tx.commit().await.map_err(|_|unavailable())?;return Ok((StatusCode::CREATED,Json(response)));
     }
     if expected!=revision{return Err(conflict());}
+    if target!=approver && tx.query_opt("SELECT 1 FROM account_vaults WHERE identity_id=$1",&[&identity]).await.map_err(|_|unavailable())?.is_some(){
+        let ticket=auth::bytes(request.ticket.as_deref().ok_or_else(forbidden)?,Some(32))?;
+        if tx.execute("UPDATE vault_logins l SET consumed=true FROM account_vaults b WHERE l.generation=b.generation AND b.identity_id=$1 AND l.change_device=$2 AND l.ticket_hash=$3 AND NOT l.consumed AND l.expires>$4",&[&identity,&approver,&digest(&[&ticket]).to_vec(),&auth::now()?]).await.map_err(|_|unavailable())?!=1{return Err(forbidden())}
+    }
     let root=tx.query_one("SELECT root_ed,root_ml FROM accounts WHERE id=$1",&[&identity]).await.map_err(|_|unavailable())?;
     let root=PublicKey::new(&root.get::<_,Vec<u8>>(0),&root.get::<_,Vec<u8>>(1)).map_err(|_|unavailable())?;
     request.root_proof.verify(&root,&record)?;
@@ -52,6 +56,7 @@ pub async fn revoke(State(config):State<Arc<Config>>,headers:HeaderMap,request:R
     for scope in scopes{let id:Vec<u8>=scope.get(0);tx.execute("UPDATE scopes SET revision=revision+1,key_epoch=key_epoch+1 WHERE id=$1",&[&id]).await.map_err(|_|unavailable())?;}
     tx.execute("UPDATE devices SET active=false WHERE id=$1",&[&target]).await.map_err(|_|unavailable())?;
     tx.execute("DELETE FROM remote_sessions WHERE device_id=$1",&[&target]).await.map_err(|_|unavailable())?;
+    tx.execute("SELECT pg_notify('pulchra_session_ended',encode($1::bytea,'hex'))",&[&target]).await.map_err(|_|unavailable())?;
     tx.execute("DELETE FROM auth_challenges WHERE identity_id=$1 AND device_id=$2",&[&identity,&target]).await.map_err(|_|unavailable())?;
     let next=revision+1;
     tx.execute("UPDATE account_control SET revision=$2 WHERE identity_id=$1",&[&identity,&next]).await.map_err(|_|unavailable())?;
@@ -63,4 +68,48 @@ pub async fn revoke(State(config):State<Arc<Config>>,headers:HeaderMap,request:R
     }
     tx.commit().await.map_err(|_|unavailable())?;
     Ok((StatusCode::CREATED,Json(result(next))))
+}
+
+pub(crate) async fn manage(tx:&tokio_postgres::Transaction<'_>,identity:&Vec<u8>,device:&Vec<u8>,op:&str,v:&Value,now:i64)->Result<Value,Error>{
+    if op=="devices" {
+        let platform=v["platform"].as_str().filter(|p|matches!(*p,"Windows"|"macOS"|"Linux"|"Other")).ok_or_else(invalid)?;
+        tx.execute("INSERT INTO device_activity(device_id,platform,last_used) VALUES($1,$2,$3)
+            ON CONFLICT(device_id) DO UPDATE SET platform=$2,last_used=$3 WHERE device_activity.last_used<$3-10",
+            &[device,&platform,&now]).await.map_err(|_|unavailable())?;
+        let rev:i64=tx.query_one("SELECT revision FROM account_control WHERE identity_id=$1 FOR SHARE",&[identity]).await.map_err(|_|unavailable())?.get(0);
+        let rows=tx.query("SELECT d.id,d.authorized_at,a.label,a.platform,a.last_used,
+            EXISTS(SELECT 1 FROM remote_sessions s WHERE s.device_id=d.id AND expires_at>$2)
+            FROM devices d LEFT JOIN device_activity a ON a.device_id=d.id
+            WHERE d.identity_id=$1 AND d.active ORDER BY d.id=$3 DESC,a.last_used DESC NULLS LAST,d.id",
+            &[identity,&now,device]).await.map_err(|_|unavailable())?;
+        let mut items=Vec::new();
+        for row in rows{
+            let id:Vec<u8>=row.get(0);
+            let last=row.get::<_,Option<i64>>(4);
+            let signed=row.get::<_,bool>(5);
+            items.push(json!({"id":human_id("pdev_",&id.as_slice().try_into().map_err(|_|unavailable())?),
+                "current":id==*device,"authorized":row.get::<_,Option<i64>>(1),"label":row.get::<_,Option<String>>(2),
+                "platform":row.get::<_,Option<String>>(3),"lastUsed":last,"signedIn":signed,
+                "online":signed && last.is_some_and(|t|t>=now-60)}));
+        }
+        return Ok(json!({"status":"devices","revision":rev.to_string(),"devices":items}))
+    }
+    let target=if op=="signOutOthers"{None}else{
+        Some(pulchra_server::security::parse_id("pdev_",v["deviceId"].as_str().ok_or_else(invalid)?).map_err(|_|invalid())?.to_vec())
+    };
+    if op=="rename" {
+        let label=v["label"].as_str().map(str::trim).filter(|s|!s.is_empty() && s.chars().count()<=48 && !s.chars().any(char::is_control)).ok_or_else(invalid)?;
+        if tx.execute("INSERT INTO device_activity(device_id,label,last_used) SELECT id,$3,0 FROM devices WHERE identity_id=$1 AND id=$2 AND active ON CONFLICT(device_id) DO UPDATE SET label=$3",&[identity,&target,&label]).await.map_err(|_|unavailable())?!=1{return Err(forbidden())}
+    }else{
+        if tx.query_opt("SELECT 1 FROM account_vaults WHERE identity_id=$1",&[identity]).await.map_err(|_|unavailable())?.is_none(){return Err(forbidden())}
+        let rows=tx.query("UPDATE devices SET signed_out=true WHERE identity_id=$1 AND active AND id<>$2 AND ($3::bytea IS NULL OR id=$3) RETURNING id",&[identity,device,&target]).await.map_err(|_|unavailable())?;
+        if rows.is_empty() && target.is_some(){return Err(forbidden())}
+        for row in rows{
+            let id:Vec<u8>=row.get(0);
+            tx.execute("DELETE FROM remote_sessions WHERE device_id=$1",&[&id]).await.map_err(|_|unavailable())?;
+            tx.execute("SELECT pg_notify('pulchra_session_ended',encode($1::bytea,'hex'))",&[&id]).await.map_err(|_|unavailable())?;
+            tx.execute("DELETE FROM vault_logins WHERE resume_device=$1 OR change_device=$1 OR approved_by=$1",&[&id]).await.map_err(|_|unavailable())?;
+        }
+    }
+    Ok(json!({"status":"saved"}))
 }

@@ -39,6 +39,7 @@ mod community_members;
 mod invites;
 mod removal;
 mod devices;
+mod account_vault;
 mod history;
 mod ownership;
 mod departure;
@@ -135,6 +136,7 @@ async fn run() -> Result<(), &'static str> {
         .route("/v1/scopes/{scope}/reports",get(reports::catalog))
         .route("/v1/auth/challenges",post(auth::challenge))
         .route("/v1/accounts",post(auth::enroll))
+        .route("/v1/account/vault",post(account_vault::handle).layer(DefaultBodyLimit::max(16*1024*1024)))
         .route("/v1/profiles",post(profiles::update).get(profiles::directory))
         .route("/v1/account/communities",get(community_directory::account_communities))
         .route("/v1/community-directory",post(community_directory::update).get(community_directory::search))
@@ -225,6 +227,7 @@ async fn run() -> Result<(), &'static str> {
         .route("/v1/scopes/{scope}/ownership",get(ownership::inspect))
         .route("/v1/conversation-requests",get(conversation_requests::list).post(conversation_requests::request))
         .route("/v1/conversation-requests/{request}",post(conversation_requests::ready))
+        .route("/v1/community-destinations",post(prekeys::community_destination))
         .route("/v1/prekeys",post(prekeys::publish).get(prekeys::discover))
         .route("/v1/prekeys/{id}",get(prekeys::fetch))
         .route("/v1/prekeys/{id}/command-window",post(prekeys::window::publish).get(prekeys::window::fetch))

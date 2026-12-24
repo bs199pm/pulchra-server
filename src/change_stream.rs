@@ -8,6 +8,7 @@ use crate::{auth::{self,Error,unavailable},channels,config::Config,storage};
 #[derive(Clone)]
 enum Hint {
     AuthorityChanged,
+    SessionEnded,
     Insights {scope:Vec<u8>,root:Vec<u8>},
     Report {case:Vec<u8>,root:Vec<u8>},
     Inbox,
@@ -95,12 +96,20 @@ async fn listen(config:&Config, changes:&Changes)->Result<(),()> {
             }
         }
     });
-    client.batch_execute("LISTEN pulchra_insights_change; LISTEN pulchra_report_change; LISTEN pulchra_scope_change; LISTEN pulchra_authority_change; LISTEN pulchra_inbox_change; LISTEN pulchra_story_change; LISTEN pulchra_prekey_change; LISTEN pulchra_device_scope; LISTEN pulchra_bot_call; LISTEN pulchra_command_window; LISTEN pulchra_conversation_request").await.map_err(|_|())?;
+    client.batch_execute("LISTEN pulchra_session_ended; LISTEN pulchra_insights_change; LISTEN pulchra_report_change; LISTEN pulchra_scope_change; LISTEN pulchra_authority_change; LISTEN pulchra_inbox_change; LISTEN pulchra_story_change; LISTEN pulchra_prekey_change; LISTEN pulchra_device_scope; LISTEN pulchra_bot_call; LISTEN pulchra_command_window; LISTEN pulchra_conversation_request").await.map_err(|_|())?;
     *changes.0.lock().unwrap()=Some(HashMap::new());
     while let Some((channel,id))=receiver.recv().await {
         let online:Vec<Vec<u8>>=changes.0.lock().unwrap().as_ref().unwrap().iter()
             .filter(|(_,tx)|tx.receiver_count()>0).map(|(id,_)|id.clone()).collect();
         if online.is_empty(){continue;}
+        if channel=="pulchra_session_ended" {
+            if let Some(target)=online.iter().find(|d|d.iter().map(|b|format!("{b:02x}")).collect::<String>()==id){
+                if let Some(tx)=changes.0.lock().unwrap().as_ref().and_then(|m|m.get(target)){
+                    let _=tx.send(Hint::SessionEnded);
+                }
+            }
+            continue;
+        }
         if channel=="pulchra_story_change" {
             // Match the stories feed audience. Only a content-free wakeup leaves the server.
             let rows=client.query("SELECT d.id FROM scopes s
@@ -217,7 +226,7 @@ async fn allowed(config:&Config,headers:&HeaderMap,hint:&Hint)->Result<bool,Erro
             crate::social::pair_lock(&tx,&actor.identity.to_vec(),identity,false).await?;
             if crate::social::blocked(&tx,&actor.identity.to_vec(),identity).await?{return Err(crate::conversations::forbidden())}
             return Ok(())
-        },Hint::AuthorityChanged|Hint::Inbox|Hint::Stories|Hint::Conversations=>return Ok(()),Hint::CommandWindow(id)=>{
+        },Hint::SessionEnded|Hint::AuthorityChanged|Hint::Inbox|Hint::Stories|Hint::Conversations=>return Ok(()),Hint::CommandWindow(id)=>{
             let live=tx.query_opt("SELECT 1 FROM prekey_offers WHERE id=$1 AND owner_device=$2 AND command_window IS NOT NULL AND expires_at>$3",
                 &[id,&actor.device.to_vec(),&auth::now()?]).await.map_err(|_|unavailable())?;
             return live.map(|_|()).ok_or_else(crate::conversations::forbidden)
@@ -297,8 +306,10 @@ pub async fn open(State(config):State<Arc<Config>>,Extension(changes):Extension<
             if matches!(&hint,Hint::Conversations)&&!conversations{continue;}
             if matches!(&hint,Hint::Signal{kind,..} if kind=="viewing") && options.viewing!=Some(true){continue;}
             if matches!(&hint,Hint::Signal{..})&&!signals{continue;}
+            // A deleted session cannot pass allowed(). Only send a content-free wakeup.
+            if matches!(hint,Hint::SessionEnded){break "session-ended".to_owned()}
             if allowed(&config,&headers,&hint).await.ok()?{
-                let (scope,kind)=match hint{Hint::Insights{root,..}=>{let root=pulchra_server::security::human_id("scope_",&root.as_slice().try_into().ok()?);break if detailed{format!("insights/{root}")}else{root}},Hint::Report{root,..}=>break pulchra_server::security::human_id("scope_",&root.as_slice().try_into().ok()?),Hint::Presence(identity)=>break format!("presence/{}",pulchra_server::security::human_id("pid_",&identity.as_slice().try_into().ok()?)),Hint::Conversations=>break "conversations".to_owned(),Hint::AuthorityChanged=>{
+                let (scope,kind)=match hint{Hint::SessionEnded=>return None,Hint::Insights{root,..}=>{let root=pulchra_server::security::human_id("scope_",&root.as_slice().try_into().ok()?);break if detailed{format!("insights/{root}")}else{root}},Hint::Report{root,..}=>break pulchra_server::security::human_id("scope_",&root.as_slice().try_into().ok()?),Hint::Presence(identity)=>break format!("presence/{}",pulchra_server::security::human_id("pid_",&identity.as_slice().try_into().ok()?)),Hint::Conversations=>break "conversations".to_owned(),Hint::AuthorityChanged=>{
                     // A scope-neutral refresh preserves the live subscription and any
                     // queued hints. Every named hint still passes current authorization.
                     if keys{
