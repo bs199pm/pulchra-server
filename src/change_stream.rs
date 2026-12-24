@@ -11,6 +11,7 @@ enum Hint {
     Insights {scope:Vec<u8>,root:Vec<u8>},
     Report {case:Vec<u8>,root:Vec<u8>},
     Inbox,
+    Stories,
     Conversations,
     Presence(Vec<u8>),
     BotCall {root:Vec<u8>,scope:Vec<u8>},
@@ -21,7 +22,7 @@ enum Hint {
 }
 type Listeners = HashMap<Vec<u8>,broadcast::Sender<Hint>>;
 #[derive(serde::Deserialize)]
-pub struct Options {detailed:Option<bool>,signals:Option<bool>,viewing:Option<bool>,inbox:Option<bool>,channel_keys:Option<bool>,bot_calls:Option<bool>,command_windows:Option<bool>,conversations:Option<bool>,presence:Option<String>}
+pub struct Options {detailed:Option<bool>,signals:Option<bool>,viewing:Option<bool>,inbox:Option<bool>,stories:Option<bool>,channel_keys:Option<bool>,bot_calls:Option<bool>,command_windows:Option<bool>,conversations:Option<bool>,presence:Option<String>}
 #[derive(Clone,Default)]
 pub struct Changes(Arc<Mutex<Option<Listeners>>>,Arc<Mutex<HashMap<Vec<u8>,HashMap<Vec<u8>,usize>>>>);
 
@@ -94,12 +95,34 @@ async fn listen(config:&Config, changes:&Changes)->Result<(),()> {
             }
         }
     });
-    client.batch_execute("LISTEN pulchra_insights_change; LISTEN pulchra_report_change; LISTEN pulchra_scope_change; LISTEN pulchra_authority_change; LISTEN pulchra_inbox_change; LISTEN pulchra_prekey_change; LISTEN pulchra_device_scope; LISTEN pulchra_bot_call; LISTEN pulchra_command_window; LISTEN pulchra_conversation_request").await.map_err(|_|())?;
+    client.batch_execute("LISTEN pulchra_insights_change; LISTEN pulchra_report_change; LISTEN pulchra_scope_change; LISTEN pulchra_authority_change; LISTEN pulchra_inbox_change; LISTEN pulchra_story_change; LISTEN pulchra_prekey_change; LISTEN pulchra_device_scope; LISTEN pulchra_bot_call; LISTEN pulchra_command_window; LISTEN pulchra_conversation_request").await.map_err(|_|())?;
     *changes.0.lock().unwrap()=Some(HashMap::new());
     while let Some((channel,id))=receiver.recv().await {
         let online:Vec<Vec<u8>>=changes.0.lock().unwrap().as_ref().unwrap().iter()
             .filter(|(_,tx)|tx.receiver_count()>0).map(|(id,_)|id.clone()).collect();
         if online.is_empty(){continue;}
+        if channel=="pulchra_story_change" {
+            // Match the stories feed audience. Only a content-free wakeup leaves the server.
+            let rows=client.query("SELECT d.id FROM scopes s
+                JOIN profiles p ON p.identity_id=s.owner_identity AND p.kind='profile.publish'
+                LEFT JOIN social_policies policy ON policy.identity_id=s.owner_identity
+                JOIN devices d ON d.active AND d.id=ANY($2)
+                WHERE s.id=decode($1,'hex') AND s.is_story AND NOT s.deleted
+                AND (d.identity_id=s.owner_identity OR (
+                    COALESCE(policy.stories_permission,0)<>2
+                    AND NOT EXISTS (SELECT 1 FROM social_edges b WHERE b.kind='block' AND b.state='active'
+                        AND ((b.actor=d.identity_id AND b.target=s.owner_identity) OR (b.target=d.identity_id AND b.actor=s.owner_identity)))
+                    AND ((p.listed AND NOT s.followers_only AND COALESCE(policy.stories_permission,0)=0)
+                        OR EXISTS (SELECT 1 FROM social_edges f WHERE f.actor=d.identity_id AND f.target=s.owner_identity
+                            AND f.kind='follow' AND f.state='active'))))",&[&id,&online]).await.map_err(|_|())?;
+            let listeners=changes.0.lock().unwrap();
+            for row in rows {
+                if let Some(tx)=listeners.as_ref().and_then(|m|m.get(&row.get::<_,Vec<u8>>(0))) {
+                    let _=tx.send(Hint::Stories);
+                }
+            }
+            continue;
+        }
         if channel=="pulchra_insights_change" {
             if let Some((root,scope))=id.split_once(':') {
                 let rows=client.query("SELECT h.device_id,c.id,c.parent_id FROM history_requests h JOIN scopes c ON c.parent_id=h.scope_id WHERE h.scope_id=decode($1,'hex') AND c.id=decode($2,'hex') AND h.device_id=ANY($3)",&[&root,&scope,&online]).await.map_err(|_|())?;
@@ -194,7 +217,7 @@ async fn allowed(config:&Config,headers:&HeaderMap,hint:&Hint)->Result<bool,Erro
             crate::social::pair_lock(&tx,&actor.identity.to_vec(),identity,false).await?;
             if crate::social::blocked(&tx,&actor.identity.to_vec(),identity).await?{return Err(crate::conversations::forbidden())}
             return Ok(())
-        },Hint::AuthorityChanged|Hint::Inbox|Hint::Conversations=>return Ok(()),Hint::CommandWindow(id)=>{
+        },Hint::AuthorityChanged|Hint::Inbox|Hint::Stories|Hint::Conversations=>return Ok(()),Hint::CommandWindow(id)=>{
             let live=tx.query_opt("SELECT 1 FROM prekey_offers WHERE id=$1 AND owner_device=$2 AND command_window IS NOT NULL AND expires_at>$3",
                 &[id,&actor.device.to_vec(),&auth::now()?]).await.map_err(|_|unavailable())?;
             return live.map(|_|()).ok_or_else(crate::conversations::forbidden)
@@ -258,6 +281,7 @@ pub async fn open(State(config):State<Arc<Config>>,Extension(changes):Extension<
     }
     let detailed=options.detailed==Some(true);
     let signals=options.signals==Some(true);
+    let stories=options.stories==Some(true);
     let inbox=options.inbox==Some(true);
     let conversations=options.conversations==Some(true);
     let deadline=tokio::time::Instant::now()+Duration::from_secs(3600);
@@ -268,6 +292,7 @@ pub async fn open(State(config):State<Arc<Config>>,Extension(changes):Extension<
             if matches!(&hint,Hint::CommandWindow(_))&&!windows{continue;}
             if matches!(&hint,Hint::BotCall{..})&&!calls{continue;}
             if matches!(&hint,Hint::ChannelKey(_))&&!keys{continue;}
+            if matches!(&hint,Hint::Stories)&&!stories{continue;}
             if matches!(&hint,Hint::Inbox)&&!inbox{continue;}
             if matches!(&hint,Hint::Conversations)&&!conversations{continue;}
             if matches!(&hint,Hint::Signal{kind,..} if kind=="viewing") && options.viewing!=Some(true){continue;}
@@ -282,7 +307,7 @@ pub async fn open(State(config):State<Arc<Config>>,Extension(changes):Extension<
                         pending=offers.into_iter().chain(pending).collect::<Vec<_>>().into_iter();
                     }
                     break "ready".to_owned()
-                },Hint::CommandWindow(id)=>break format!("window/{}",pulchra_server::security::human_id("prekey_",&id.as_slice().try_into().ok()?)),Hint::BotCall{root,scope}=>break format!("bot-call/{}/{}",pulchra_server::security::human_id("scope_",&root.as_slice().try_into().ok()?),pulchra_server::security::human_id("scope_",&scope.as_slice().try_into().ok()?)),Hint::ChannelKey(scope)=>break format!("keys/{}",pulchra_server::security::human_id("scope_",&scope.as_slice().try_into().ok()?)),Hint::Inbox=>break "inbox".to_owned(),Hint::Scope(scope)=>(scope,None),Hint::Signal{scope,kind,..}=>(scope,Some(kind))};
+                },Hint::CommandWindow(id)=>break format!("window/{}",pulchra_server::security::human_id("prekey_",&id.as_slice().try_into().ok()?)),Hint::BotCall{root,scope}=>break format!("bot-call/{}/{}",pulchra_server::security::human_id("scope_",&root.as_slice().try_into().ok()?),pulchra_server::security::human_id("scope_",&scope.as_slice().try_into().ok()?)),Hint::ChannelKey(scope)=>break format!("keys/{}",pulchra_server::security::human_id("scope_",&scope.as_slice().try_into().ok()?)),Hint::Stories=>break "stories".to_owned(),Hint::Inbox=>break "inbox".to_owned(),Hint::Scope(scope)=>(scope,None),Hint::Signal{scope,kind,..}=>(scope,Some(kind))};
                 let id=pulchra_server::security::human_id("scope_",&scope.as_slice().try_into().ok()?);
                 break kind.map_or_else(||id.clone(),|k|format!("signal/{k}/{id}"));
             }
