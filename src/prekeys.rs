@@ -36,6 +36,9 @@ pub(crate) async fn community_destination(State(config):State<Arc<Config>>,heade
         ON CONFLICT(scope_id,device_id) DO UPDATE SET epoch=excluded.epoch,record=excluded.record,ed=excluded.ed,ml=excluded.ml
         WHERE community_destinations.epoch<excluded.epoch OR community_destinations.record=excluded.record",
         &[&scope,&device,&epoch,&record,&ed,&ml]).await.map_err(|_|unavailable())?!=1{return Err(conflict())}
+    tx.query("SELECT pg_notify('pulchra_scope_change',encode($1::bytea,'hex')) WHERE $3::bigint>1
+        AND NOT EXISTS(SELECT 1 FROM recipient_packages WHERE scope_id=$1 AND device_id=$2 AND key_epoch=$3)",
+        &[&scope,&device,&epoch]).await.map_err(|_|unavailable())?;
     tx.commit().await.map_err(|_|unavailable())?;
     Ok(StatusCode::NO_CONTENT)
 }

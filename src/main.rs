@@ -136,6 +136,7 @@ async fn run() -> Result<(), &'static str> {
         .route("/v1/scopes/{scope}/reports",get(reports::catalog))
         .route("/v1/auth/challenges",post(auth::challenge))
         .route("/v1/accounts",post(auth::enroll))
+        .route("/v1/account/vault/watch",post(account_vault::watch).layer(DefaultBodyLimit::max(1024)))
         .route("/v1/account/vault",post(account_vault::handle).layer(DefaultBodyLimit::max(16*1024*1024)))
         .route("/v1/profiles",post(profiles::update).get(profiles::directory))
         .route("/v1/account/communities",get(community_directory::account_communities))

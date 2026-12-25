@@ -219,19 +219,28 @@ pub(crate) async fn apply_operation(config:&Config,headers:&HeaderMap,request:En
     if !retried&&kind=="message.react-cleanup"{crate::interactions::cleanup(&tx,&scope,payload,receipt.sequence).await?;}
     if !retried&&kind.starts_with("blob."){crate::blobs::apply(&tx,&config,&scope,&input.device,kind,payload,receipt.sequence).await?;}
     if !retried && kind=="key.provision" {
-        if let V::Bytes(package)=&payload[&2] && package.starts_with(b"PCK1") {
+        if let V::Bytes(package)=&payload[&2] && (package.starts_with(b"PCK1")||package.starts_with(b"PCK2")) {
             if scope!=root || package.len()<=20{return Err(invalid())}
             let removal=i64::from_be_bytes(package[4..12].try_into().map_err(|_|invalid())?);
             let from=i64::from_be_bytes(package[12..20].try_into().map_err(|_|invalid())?);
-            if from<1||from>=receipt.epoch{return Err(invalid())}
-            let row=tx.query_opt("SELECT e.record FROM recipient_packages p
-                JOIN events e ON e.scope_id=p.scope_id AND e.sequence=p.sequence
+            let peer=package.starts_with(b"PCK2");
+            if from<1||from>receipt.epoch||(!peer&&from==receipt.epoch){return Err(invalid())}
+            let row=tx.query_opt("SELECT e.record,s.owner_identity FROM recipient_packages p
+                JOIN scopes s ON s.id=p.scope_id
+                JOIN events e ON e.scope_id=p.scope_id AND e.sequence=$4
                 JOIN community_destinations d ON d.scope_id=p.scope_id AND d.device_id=$5 AND d.epoch=$6
-                WHERE p.scope_id=$1 AND p.device_id=$2 AND p.key_epoch=$3 AND p.sequence=$4",
-                &[&scope,&input.device,&receipt.epoch,&removal,&recipient_device,&from]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;
+                WHERE p.scope_id=$1 AND p.device_id=$2 AND p.key_epoch=$3 AND ($7 OR p.sequence=$4)",
+                &[&scope,&input.device,&receipt.epoch,&removal,&recipient_device,&from,&peer]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;
             let raw=row.get::<_,Option<Vec<u8>>>(0).ok_or_else(forbidden)?;
             let V::Array(fields)=decode(&raw,DecodeLimits::bounded(65536)).map_err(|_|invalid())? else{return Err(invalid())};
-            if fields.get(7)!=Some(&V::Text("member.remove".into()))||fields.get(6)!=Some(&V::Bytes(input.device.clone())){return Err(forbidden())}
+            let Some(V::Map(body))=fields.get(10) else{return Err(forbidden())};
+            let committed=matches!(body.get(&2),Some(V::Bytes(b)) if b.starts_with(b"PCH1R002")&&b.len()>=40);
+            if fields.get(7)==Some(&V::Text("member.leave".into())){
+                if !peer||row.get::<_,Option<Vec<u8>>>(1).as_ref()!=Some(&identity)
+                    ||body.get(&0)!=Some(&V::Unsigned(receipt.epoch as u64))
+                    ||fields.get(5)==Some(&payload[&0]){return Err(forbidden())}
+            }else if fields.get(7)!=Some(&V::Text("member.remove".into()))||body.get(&1)!=Some(&V::Unsigned(receipt.epoch as u64))
+                ||(!(peer&&committed)&&fields.get(6)!=Some(&V::Bytes(input.device.clone()))){return Err(forbidden())}
         }
     }
     if !retried&&kind.starts_with("key."){crate::history::apply(&tx,&scope,&root,kind,payload,receipt.sequence,receipt.epoch).await?;}
@@ -244,13 +253,16 @@ pub(crate) async fn apply_operation(config:&Config,headers:&HeaderMap,request:En
         if kind=="bot.propose"||kind=="bot.accept"{crate::bots::apply(&tx,&scope,&identity,&input.device,kind,payload,receipt.sequence,&input.record,&input.ed,&input.ml).await?;}
         if kind=="community.appearance"{crate::community_appearance::apply(&tx,&scope,payload).await?;}
         if kind=="community.delete"||kind=="channel.delete"{crate::deletion::community(&tx,&scope,receipt.sequence).await?;}
-        if kind=="member.leave"{crate::departure::apply(&tx,&scope,&identity,payload).await?;}
+        if kind=="member.leave"{
+            crate::departure::apply(&tx,&scope,&identity,payload).await?;
+            crate::removal::inherit_public(tx,&root,receipt.sequence,counter(&payload[&0])?,true).await?;
+        }
         if kind=="owner.transfer"{crate::ownership::transfer(&tx,&scope,&identity,&fixed(&payload[&0])?).await?;}
         if kind=="member.unban"{crate::removal::unban(&tx,&scope,&identity,payload).await?;}
         if kind=="member.remove"||kind=="channel.remove"{crate::removal::apply(&tx,&scope,&root,&identity,kind,payload).await?;}
         if kind=="member.remove"{
-            if matches!(&payload[&2],V::Bytes(b) if b.starts_with(b"PCH1")){
-                crate::removal::inherit_channels(tx,&root,receipt.sequence,counter(&payload[&1])?).await?;
+            if let V::Bytes(b)=&payload[&2] && b.starts_with(b"PCH1"){
+                crate::removal::inherit_channels(tx,&root,receipt.sequence,counter(&payload[&1])?,b,&input.device).await?;
             }
             crate::notifications::record(tx,&fixed(&payload[&0])?,&identity,&input.device,&operation,"community_removed").await?;
         }
@@ -305,7 +317,8 @@ pub(crate) async fn apply_operation(config:&Config,headers:&HeaderMap,request:En
     Ok((StatusCode::CREATED,Json(json!({"operationId":STANDARD.encode(operation),"scope":STANDARD.encode(scope),"sequence":receipt.sequence.to_string(),"revision":receipt.revision.to_string(),"keyEpoch":receipt.epoch.to_string()}))))
 }
 
-/// Only this authenticated device's current package, with its original signatures.
+/// Prefer the authenticated device's current package, then its assigned public
+/// channel creation package. Both retain the original signatures and epoch.
 pub(crate) async fn key_package(State(config):State<Arc<Config>>,headers:HeaderMap,Path(scope):Path<String>)->Result<(StatusCode,Json<Value>),Error> {
     let scope=parse_id("scope_",&scope).map_err(|_|invalid())?.to_vec();
     let mut connection=storage::connect_ready(&config).await.map_err(|_|unavailable())?;
@@ -324,11 +337,15 @@ pub(crate) async fn key_package(State(config):State<Arc<Config>>,headers:HeaderM
               AND substring(child.community_channel_key FROM 1 FOR 8)=int8send(parent.key_epoch)
             ON CONFLICT DO NOTHING",&[&scope,&actor.device.to_vec()]).await.map_err(|_|unavailable())?;
     }
+    // A device offline at channel creation may still need its assigned
+    // creation package to verify the catalog and request the current key.
+    // Keep the current VIEW check and prefer the device's current package.
+    // Legacy rotations have no channel_epochs row. Do not create a new
+    // assignment for those channels or report the old key as current.
     let row=tx.query_opt("SELECT e.record,e.ed_signature,e.ml_signature,e.sequence,p.key_epoch,CASE WHEN e.sequence=1 THEN s.community_channel_key END FROM scopes s JOIN recipient_packages p ON p.scope_id=s.id
         JOIN events e ON e.scope_id=p.scope_id AND e.sequence=p.sequence
         WHERE s.id=$1 AND p.device_id=$2 AND (p.key_epoch=s.key_epoch OR
-          (p.key_epoch=1 AND p.sequence=1 AND NOT s.private AND s.community_channel_key IS NOT NULL
-           AND EXISTS (SELECT 1 FROM channel_epochs c WHERE c.channel_id=s.id AND c.key_epoch=s.key_epoch)))
+          (p.key_epoch=1 AND p.sequence=1 AND NOT s.private AND s.community_channel_key IS NOT NULL))
         ORDER BY p.key_epoch DESC LIMIT 1",&[&scope,&actor.device.to_vec()]).await.map_err(|_|unavailable())?;
     let Some(row)=row else{
         let mut pending=json!({"status":"pending_client_grant"});
@@ -367,6 +384,17 @@ pub(crate) async fn events(State(config):State<Arc<Config>>,headers:HeaderMap,Pa
     let community_delivery=scope==root && tx.query_one("SELECT kind='community' AND parent_id IS NULL AND NOT EXISTS
         (SELECT 1 FROM community_destinations d WHERE d.scope_id=s.id AND d.device_id=$2 AND d.epoch=s.key_epoch)
         FROM scopes s WHERE id=$1",&[&scope,&actor.device.to_vec()]).await.map_err(|_|unavailable())?.get::<_,bool>(0);
+    let recovery:Option<i64>=if scope==root && state.get::<_,i64>(3)>1 {
+        tx.query_one("SELECT CASE WHEN min(p.sequence) IS NOT NULL THEN COALESCE(
+            (SELECT sequence FROM community_departure_epochs WHERE community=$1 AND key_epoch=$3 LIMIT 1),
+            min(p.sequence)) END FROM recipient_packages p WHERE p.scope_id=$1 AND p.key_epoch=$3
+            AND EXISTS(SELECT 1 FROM recipient_packages WHERE scope_id=$1 AND device_id=$2 AND key_epoch=$3)
+            AND EXISTS(SELECT 1 FROM community_destinations dest JOIN devices d ON d.id=dest.device_id AND d.active
+                JOIN memberships m ON m.identity_id=d.identity_id AND m.scope_id=dest.scope_id
+                WHERE dest.scope_id=$1 AND NOT EXISTS(SELECT 1 FROM recipient_packages k
+                    WHERE k.scope_id=$1 AND k.device_id=d.id AND k.key_epoch=$3))",
+            &[&scope,&actor.device.to_vec(),&state.get::<_,i64>(3)]).await.map_err(|_|unavailable())?.get(0)
+    }else{None};
     let mut channel_epochs=Vec::new();
     if scope!=root && state.get::<_,i64>(3)>1 {
         for row in tx.query("SELECT key_epoch,parent_epoch,removal_sequence,boundary,revision FROM channel_epochs
@@ -432,5 +460,5 @@ pub(crate) async fn events(State(config):State<Arc<Config>>,headers:HeaderMap,Pa
     let hidden_files=tx.query("SELECT DISTINCT blob_id FROM hidden_content_files WHERE scope_id=$1 ORDER BY blob_id",&[&scope]).await.map_err(|_|unavailable())?.into_iter()
         .map(|r|{let id:[u8;32]=r.get::<_,Vec<u8>>(0).try_into().map_err(|_|unavailable())?;Ok(pulchra_server::security::human_id("blob_",&id))}).collect::<Result<Vec<_>,Error>>()?;
     tx.commit().await.map_err(|_|unavailable())?;
-    Ok(Json(json!({"channelEpochs":channel_epochs,"communityDelivery":community_delivery,"hiddenPosts":hidden_posts,"visibilityRevision":state.get::<_,i64>(4).to_string(),"hiddenFiles":hidden_files,"events":events,"next":next.to_string(),"head":head.to_string(),"hasMore":next<head,"revision":state.get::<_,i64>(2).to_string(),"keyEpoch":state.get::<_,i64>(3).to_string()})))
+    Ok(Json(json!({"channelEpochs":channel_epochs,"communityRecovery":recovery.map(|n|n.to_string()),"communityDelivery":community_delivery,"hiddenPosts":hidden_posts,"visibilityRevision":state.get::<_,i64>(4).to_string(),"hiddenFiles":hidden_files,"events":events,"next":next.to_string(),"head":head.to_string(),"hasMore":next<head,"revision":state.get::<_,i64>(2).to_string(),"keyEpoch":state.get::<_,i64>(3).to_string()})))
 }

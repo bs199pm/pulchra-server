@@ -113,6 +113,46 @@ async fn setup(tx: &Transaction<'_>, config: &Config) -> Result<ServerSetup<Suit
     ServerSetup::deserialize(&unprotect(config, b"opaque-v1", row.get(0))?)
         .map_err(|_| unavailable())
 }
+// Subscribe before reading the ticket. A concurrent decision is either already
+// committed or queued. No database connection is held by an idle stream.
+static DECISIONS: std::sync::LazyLock<tokio::sync::broadcast::Sender<String>> =
+    std::sync::LazyLock::new(||tokio::sync::broadcast::channel(256).0);
+pub(crate) fn decision_changed(id:String){let _=DECISIONS.send(id);}
+
+pub(crate) async fn watch(State(config):State<Arc<Config>>,Json(v):Json<Value>)
+    ->Result<axum::response::Response,Error>{
+    use axum::response::IntoResponse;
+    use std::time::Duration;
+    let events=DECISIONS.subscribe();
+    let hash=digest(&[&bytes(&v["ticket"],Some(32))?]).to_vec();
+    let db=storage::connect_ready(&config).await.map_err(|_|unavailable())?;
+    let now=auth::now()?;
+    let row=db.client.query_opt("SELECT encode(l.id,'hex'),l.expires,l.approval IS NOT NULL OR b.wrapped IS NOT NULL
+        FROM vault_logins l JOIN account_vaults b USING(generation) JOIN accounts a ON a.id=b.identity_id
+        WHERE l.ticket_hash=$1 AND a.active AND l.exchange IS NULL AND l.destination IS NOT NULL
+        AND l.expires>$2 AND NOT l.consumed",&[&hash,&now]).await.map_err(|_|unavailable())?.ok_or_else(unauthorized)?;
+    let id:String=row.get(0);
+    let until=tokio::time::Instant::now()+Duration::from_secs((row.get::<_,i64>(1)-now).min(1800) as u64);
+    let ready:bool=row.get(2);
+    let stream=futures_util::stream::unfold(Some((events,id)),move |state|async move{
+        let (mut events,id)=state?;
+        if !ready {
+            loop {
+                tokio::select!{
+                    _=tokio::time::sleep_until(until)=>break,
+                    signal=events.recv()=>match signal {
+                        Ok(other) if !other.is_empty()&&other!=id=>continue,
+                        _=>break,
+                    }
+                }
+            }
+        }
+        // Only a wakeup. The existing collect operation authenticates the decision.
+        Some((Ok::<_,std::convert::Infallible>(axum::response::sse::Event::default().data("changed")),None))
+    });
+    Ok(axum::response::Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default()).into_response())
+}
+
 pub(crate) async fn handle(
     State(config): State<Arc<Config>>,
     headers: HeaderMap,
@@ -241,6 +281,9 @@ pub(crate) async fn handle(
                 )
                 .await
                 .map_err(|_| unavailable())?;
+                if wrapped.is_none() {
+                    tx.query_one("SELECT pg_notify('pulchra_inbox_change',encode($1::bytea,'hex'))",&[&row.get::<_,Vec<u8>>(9)]).await.map_err(|_|unavailable())?;
+                }
             } else if row.get::<_, Option<Vec<u8>>>(1).is_none() {
                 return Err(unauthorized());
             }
@@ -400,6 +443,7 @@ pub(crate) async fn handle(
                     if changed != 1 {
                         return Err(unauthorized());
                     }
+                    tx.query_one("SELECT pg_notify('pulchra_vault_decision',encode($1::bytea,'hex')),pg_notify('pulchra_inbox_change',encode($2::bytea,'hex'))",&[&id,&identity]).await.map_err(|_|unavailable())?;
                     json!({"status":"saved"})
                 }
                 _ => return Err(invalid()),

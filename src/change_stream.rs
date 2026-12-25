@@ -66,6 +66,7 @@ pub fn start(config:Config)->Changes {
     tokio::spawn(async move {
         loop {
             let _=listen(&config,&worker).await;
+            crate::account_vault::decision_changed(String::new());
             // Closing every receiver forces a catch-up after any listener gap.
             *worker.0.lock().unwrap()=None;
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -96,9 +97,11 @@ async fn listen(config:&Config, changes:&Changes)->Result<(),()> {
             }
         }
     });
-    client.batch_execute("LISTEN pulchra_session_ended; LISTEN pulchra_insights_change; LISTEN pulchra_report_change; LISTEN pulchra_scope_change; LISTEN pulchra_authority_change; LISTEN pulchra_inbox_change; LISTEN pulchra_story_change; LISTEN pulchra_prekey_change; LISTEN pulchra_device_scope; LISTEN pulchra_bot_call; LISTEN pulchra_command_window; LISTEN pulchra_conversation_request").await.map_err(|_|())?;
+    client.batch_execute("LISTEN pulchra_vault_decision; LISTEN pulchra_session_ended; LISTEN pulchra_insights_change; LISTEN pulchra_report_change; LISTEN pulchra_scope_change; LISTEN pulchra_authority_change; LISTEN pulchra_inbox_change; LISTEN pulchra_story_change; LISTEN pulchra_prekey_change; LISTEN pulchra_device_scope; LISTEN pulchra_bot_call; LISTEN pulchra_command_window; LISTEN pulchra_conversation_request").await.map_err(|_|())?;
     *changes.0.lock().unwrap()=Some(HashMap::new());
+    crate::account_vault::decision_changed(String::new());
     while let Some((channel,id))=receiver.recv().await {
+        if channel=="pulchra_vault_decision"{crate::account_vault::decision_changed(id);continue;}
         let online:Vec<Vec<u8>>=changes.0.lock().unwrap().as_ref().unwrap().iter()
             .filter(|(_,tx)|tx.receiver_count()>0).map(|(id,_)|id.clone()).collect();
         if online.is_empty(){continue;}

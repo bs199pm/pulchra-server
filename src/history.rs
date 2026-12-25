@@ -72,13 +72,13 @@ pub async fn fetch(State(config):State<Arc<Config>>,headers:HeaderMap,Path((scop
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Page{after:String,limit:u32}
+pub(crate) struct Page{after:String,limit:u32,#[serde(default)] standby:bool}
 pub async fn work(State(config):State<Arc<Config>>,headers:HeaderMap,Path(scope):Path<String>,query:Result<Query<Page>,QueryRejection>)->Result<Json<Value>,Error>{
     let Query(page)=query.map_err(|_|invalid())?;if !(1..=100).contains(&page.limit){return Err(invalid());}
     let after=if page.after.is_empty(){vec![0;32]}else{parse_id("pdev_",&page.after).map_err(|_|invalid())?.to_vec()};
     let scope=parse_id("scope_",&scope).map_err(|_|invalid())?.to_vec();let mut connection=storage::connect_ready(&config).await.map_err(|_|unavailable())?;let tx=connection.client.transaction().await.map_err(|_|unavailable())?;
     let actor=auth::authenticate(&tx,&config,&headers).await?;let root=channels::lock(&tx,&scope,false).await?;channels::require_device(&tx,&scope,&root,&actor.identity.to_vec(),&actor.device.to_vec(),1).await?;
-    let rows=tx.query("SELECT h.device_id,d.identity_id,h.through_sequence,s.committed_sequence,d.certificate,a.root_ed,a.root_ml,s.key_epoch,has_channel_package(s.id,h.device_id,s.key_epoch),dest.record,dest.ed,dest.ml FROM history_requests h LEFT JOIN community_destinations dest ON dest.scope_id=h.scope_id AND dest.device_id=h.device_id JOIN devices d ON d.id=h.device_id AND d.active JOIN accounts a ON a.id=d.identity_id AND a.active JOIN scopes s ON s.id=h.scope_id WHERE h.scope_id=$1 AND h.device_id>$2 AND (h.through_sequence<s.committed_sequence OR NOT has_channel_package(s.id,h.device_id,s.key_epoch)) ORDER BY h.device_id LIMIT $3",&[&scope,&after,&i64::from(page.limit)]).await.map_err(|_|unavailable())?;
+    let rows=tx.query("SELECT h.device_id,d.identity_id,h.through_sequence,s.committed_sequence,d.certificate,a.root_ed,a.root_ml,s.key_epoch,has_channel_package(s.id,h.device_id,s.key_epoch),dest.record,dest.ed,dest.ml FROM history_requests h LEFT JOIN community_destinations dest ON dest.scope_id=h.scope_id AND dest.device_id=h.device_id JOIN devices d ON d.id=h.device_id AND d.active JOIN accounts a ON a.id=d.identity_id AND a.active JOIN scopes s ON s.id=h.scope_id WHERE h.scope_id=$1 AND h.device_id>$2 AND CASE WHEN $4 THEN dest.record IS NOT NULL ELSE (h.through_sequence<s.committed_sequence OR NOT has_channel_package(s.id,h.device_id,s.key_epoch)) END ORDER BY h.device_id LIMIT $3",&[&scope,&after,&i64::from(page.limit),&page.standby]).await.map_err(|_|unavailable())?;
     let count=rows.len();let mut next=page.after;let mut work=Vec::new();
     for row in rows{let device:Vec<u8>=row.get(0);let identity:Vec<u8>=row.get(1);next=human_id("pdev_",&device.as_slice().try_into().map_err(|_|unavailable())?);
         match channels::require_device(&tx,&scope,&root,&identity,&device,1).await{Err(Error(status,_)) if status==StatusCode::FORBIDDEN=>continue,Err(error)=>return Err(error),Ok(())=>{}}

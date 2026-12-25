@@ -119,6 +119,7 @@ pub(crate) async fn enroll(State(config):State<Arc<Config>>,request:Result<Json<
         tx.execute("INSERT INTO devices(id,identity_id,certificate) VALUES($1,$2,$3)",&[&device,&identity,&certificate]).await.map_err(|_|unavailable())?;
         tx.execute("UPDATE account_control SET revision=revision+1 WHERE identity_id=$1",&[&identity]).await.map_err(|_|unavailable())?;
         crate::history::queue_identity(&tx,&identity).await?;
+        tx.query_one("SELECT pg_notify('pulchra_inbox_change',encode($1::bytea,'hex'))",&[&identity]).await.map_err(|_|unavailable())?;
         tx.execute("DELETE FROM auth_challenges WHERE id=$1",&[&challenge]).await.map_err(|_|unavailable())?;
         tx.commit().await.map_err(|_|unavailable())?;
         return Ok((StatusCode::CREATED,Json(json!({"identityId":human_id("pid_",&validated.identity),"deviceId":human_id("pdev_",&validated.device)}))))

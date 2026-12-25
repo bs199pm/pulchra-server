@@ -48,21 +48,38 @@ pub async fn remove_membership(tx:&Transaction<'_>,root:&Vec<u8>,target:&Vec<u8>
 
 /// Called under the same root lock and transaction as the membership change.
 // Synced category rules are materialized in channel_overwrites.
-pub async fn inherit_channels(tx:&Transaction<'_>,root:&Vec<u8>,sequence:i64,epoch:i64)->Result<(),Error>{
+pub async fn inherit_channels(tx:&Transaction<'_>,root:&Vec<u8>,sequence:i64,epoch:i64,wrapped:&[u8],sender:&Vec<u8>)->Result<(),Error>{
+    let recoverable=wrapped.starts_with(b"PCH1R002");
+    if recoverable && wrapped.len()!=40 {
+        if wrapped.len()<=112{return Err(invalid())}
+        let identity=wrapped[40..72].to_vec();
+        let device=wrapped[72..104].to_vec();
+        let from=i64::from_be_bytes(wrapped[104..112].try_into().map_err(|_|invalid())?);
+        if &device==sender||from<1||from>=epoch{return Err(invalid())}
+        crate::history::eligible(tx,root,root,&identity,&device).await?;
+        if tx.execute("INSERT INTO recipient_packages(scope_id,device_id,sequence,key_epoch)
+            SELECT scope_id,device_id,$3,$4 FROM community_destinations
+            WHERE scope_id=$1 AND device_id=$2 AND epoch=$5",
+            &[root,&device,&sequence,&epoch,&from]).await.map_err(|_|unavailable())?!=1{return Err(conflict())}
+    }
+    inherit_public(tx,root,sequence,epoch,recoverable).await
+}
+
+pub async fn inherit_public(tx:&Transaction<'_>,root:&Vec<u8>,sequence:i64,epoch:i64,recoverable:bool)->Result<(),Error>{
     tx.execute("INSERT INTO channel_epochs(channel_id,key_epoch,parent_epoch,removal_sequence,boundary,revision)
         SELECT s.id,s.key_epoch,$2,$3,s.committed_sequence,s.revision FROM scopes s
         JOIN scopes r ON r.id=s.parent_id
         WHERE s.parent_id=$1 AND r.kind='community' AND s.kind='community' AND NOT s.private AND NOT s.deleted
         AND s.community_channel_key IS NOT NULL AND NOT s.anonymous_only
-        AND NOT EXISTS (SELECT 1 FROM memberships m JOIN devices d ON d.identity_id=m.identity_id AND d.active
+        AND ($4 OR NOT EXISTS (SELECT 1 FROM memberships m JOIN devices d ON d.identity_id=m.identity_id AND d.active
             JOIN accounts a ON a.id=m.identity_id AND a.active
             WHERE m.scope_id=$1 AND NOT EXISTS (SELECT 1 FROM community_destinations dest
-                WHERE dest.scope_id=$1 AND dest.device_id=d.id))
+                WHERE dest.scope_id=$1 AND dest.device_id=d.id)))
         AND NOT EXISTS(SELECT 1 FROM protected_role_metadata WHERE scope_id=$1 AND kind=1 AND permissions & 1=0)
         AND NOT EXISTS(SELECT 1 FROM channel_overwrites WHERE scope_id=s.id AND deny_bits & 1<>0)
         AND NOT EXISTS(SELECT 1 FROM report_restrictions WHERE root_id=$1 AND (channel_id IS NULL OR channel_id=s.id)
             AND reversed_at IS NULL AND denied & 1<>0 AND (expires_at IS NULL OR expires_at>statement_timestamp()))",
-        &[root,&epoch,&sequence]).await.map_err(|_|unavailable())?;
+        &[root,&epoch,&sequence,&recoverable]).await.map_err(|_|unavailable())?;
     Ok(())
 }
 
