@@ -232,9 +232,12 @@ pub(crate) async fn handle(
                 if dest.len() > 2048 {
                     return Err(invalid());
                 }
+                // Extend only verified sign-ins waiting for another device.
+                let device = v["device"].as_str().filter(|s| s.len() <= 48 && !s.is_empty()
+                    && s.bytes().all(|b| b.is_ascii_alphanumeric() || b" ()_-".contains(&b)));
                 tx.execute(
-                    "UPDATE vault_logins SET destination=$2 WHERE id=$1",
-                    &[&id, &dest],
+                    "UPDATE vault_logins SET destination=$2, requesting_device=$3, expires=COALESCE($4,expires) WHERE id=$1",
+                    &[&id, &dest, &device, &wrapped.is_none().then_some(now + 30 * 60)],
                 )
                 .await
                 .map_err(|_| unavailable())?;
@@ -273,9 +276,9 @@ pub(crate) async fn handle(
             match op {
                 "status" => {
                     let mut requests = Vec::new();
-                    for row in tx.query("SELECT l.id,l.destination FROM vault_logins l JOIN account_vaults b USING(generation)
+                    for row in tx.query("SELECT l.id,l.destination,l.requesting_device FROM vault_logins l JOIN account_vaults b USING(generation)
       WHERE b.identity_id=$1 AND b.wrapped IS NULL AND l.destination IS NOT NULL AND l.approval IS NULL AND l.expires>$2 AND NOT l.consumed ORDER BY expires",&[&identity,&now]).await.map_err(|_|unavailable())?{
-     requests.push(json!({"id":B64.encode(row.get::<_,Vec<u8>>(0)),"destination":B64.encode(row.get::<_,Vec<u8>>(1))}))
+     requests.push(json!({"id":B64.encode(row.get::<_,Vec<u8>>(0)),"destination":B64.encode(row.get::<_,Vec<u8>>(1)),"device":row.get::<_,Option<String>>(2)}))
     }
                     json!({"configured":current.is_some(),"required":current.as_ref().is_none_or(|r|r.get::<_,bool>(1)),"generation":generation.map(|g|B64.encode(g)),"revision":current.map(|r|r.get::<_,i64>(2)),"requests":requests})
                 }
