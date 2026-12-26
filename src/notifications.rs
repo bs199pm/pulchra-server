@@ -15,7 +15,7 @@ pub async fn record(tx:&Transaction<'_>,recipient:&Vec<u8>,actor:&Vec<u8>,device
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Page{#[serde(default)]joins:bool,#[serde(default)]dm:bool,#[serde(default)]removals:bool,before:Option<String>,limit:u32}
+pub struct Page{#[serde(default)]joins:bool,#[serde(default)]dm:bool,#[serde(default)]removals:bool,#[serde(default)]approvals:bool,before:Option<String>,limit:u32}
 pub async fn list(State(config):State<Arc<Config>>,headers:HeaderMap,query:Result<Query<Page>,QueryRejection>)->Result<Json<Value>,Error>{
  let Query(page)=query.map_err(|_|invalid())?;
  if !(1..=4).contains(&page.limit){return Err(invalid())}
@@ -35,17 +35,17 @@ pub async fn list(State(config):State<Arc<Config>>,headers:HeaderMap,query:Resul
    LEFT JOIN join_requests j ON n.kind='community_join_request' AND (j.identity_id,j.device_id,j.operation_id)=(n.actor,n.device,n.operation)
    LEFT JOIN scopes s ON s.id=j.scope_id AND s.owner_identity=n.recipient AND NOT s.deleted
    LEFT JOIN invitations i ON i.scope_id=j.scope_id AND i.verifier=j.verifier
-   LEFT JOIN operation_receipts r ON (($5 AND n.kind='dm_request') OR ($6 AND n.kind='community_removed')) AND (r.identity_id,r.device_id,r.operation_id)=(n.actor,n.device,n.operation)
+   LEFT JOIN operation_receipts r ON (($5 AND n.kind='dm_request') OR ($6 AND n.kind='community_removed') OR ($7 AND n.kind='community_join_approved')) AND (r.identity_id,r.device_id,r.operation_id)=(n.actor,n.device,n.operation)
    LEFT JOIN memberships m ON n.kind='dm_request' AND (m.scope_id,m.identity_id,m.admitted_sequence)=(r.scope_id,n.recipient,r.sequence) AND NOT m.accepted AND m.ignored_at IS NULL
    LEFT JOIN scopes chat ON chat.id=m.scope_id AND NOT chat.deleted
-   LEFT JOIN events inv ON inv.scope_id=r.scope_id AND inv.sequence=r.sequence AND (chat.id IS NOT NULL OR n.kind='community_removed')
+   LEFT JOIN events inv ON inv.scope_id=r.scope_id AND inv.sequence=r.sequence AND (chat.id IS NOT NULL OR n.kind IN ('community_removed','community_join_approved'))
    WHERE n.recipient=$1 AND n.sequence<$2
      AND (inv.record IS NOT NULL OR e.operation IS NOT NULL OR ($4 AND s.id IS NOT NULL AND j.status='pending'
           AND NOT i.removed AND NOT i.revoked AND (i.expires IS NULL OR i.expires>extract(epoch FROM now()))))
      AND (n.kind='community_removed' OR NOT EXISTS(SELECT 1 FROM social_edges b WHERE b.kind='block'
           AND ((b.actor=n.actor AND b.target=$1) OR (b.actor=$1 AND b.target=n.actor))))
    ORDER BY n.sequence DESC LIMIT $3",
-  &[&recipient,&before,&i64::from(page.limit+1),&page.joins,&page.dm,&page.removals]
+  &[&recipient,&before,&i64::from(page.limit+1),&page.joins,&page.dm,&page.removals,&page.approvals]
  ).await.map_err(|_|unavailable())?;
  let more=rows.len()>page.limit as usize;let mut items=Vec::new();
  for row in rows.iter().take(page.limit as usize){

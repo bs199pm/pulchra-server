@@ -27,7 +27,11 @@ pub async fn publish(State(config):State<Arc<Config>>,axum::Extension(changes):a
  if active{if !matches!(&plain[3],V::Text(status) if matches!(status.as_str(),"online"|"away"|"busy"|"offline")){return Err(invalid())}}else if plain[3]!=V::Null{return Err(invalid())}
  }else{encrypted_message(&p[&1])?;}
  if matches!(kind.as_str(),"typing"|"presence"|"viewing") && revision as u64>=ORDER.load(std::sync::atomic::Ordering::Relaxed){return Err(invalid())}
- if instance.as_slice()!=boot()?{return Err(conflict());}let now=auth::now()?;let expires=issued.checked_add(seconds).ok_or_else(invalid)?;if revision==0||issued>now+2||expires<=now{return Err(invalid());}
+ if instance.as_slice()!=boot()?{return Err(Error(axum::http::StatusCode::CONFLICT,"SIGNAL_SERVER_RESTARTED"));}
+ let now=auth::now()?;let expires=issued.checked_add(seconds).ok_or_else(invalid)?;
+ if revision==0{return Err(invalid());}
+ if issued>now+2{return Err(Error(axum::http::StatusCode::BAD_REQUEST,"SIGNAL_TIMESTAMP_FUTURE"));}
+ if expires<=now{return Err(Error(axum::http::StatusCode::BAD_REQUEST,"SIGNAL_LEASE_EXPIRED"));}
  let mut connection=storage::connect_ready(&config).await.map_err(|_|unavailable())?;let tx=connection.client.transaction().await.map_err(|_|unavailable())?;let actor=auth::authenticate(&tx,&config,&headers).await?;if actor.identity.as_slice()!=identity||actor.device.as_slice()!=device{return Err(auth::unauthorized());}if !actor.scopes.contains(&1){return Err(forbidden());}actor.signing.verify(&record,&ed,&ml).map_err(|_|auth::unauthorized())?;if kind!="presence"{let root=channels::lock(&tx,&scope,false).await?;channels::require_device(&tx,&scope,&root,&identity,&device,permission(kind)).await?;}
  let hash=digest(&[&record,&ed,&ml]);let key=(scope.clone(),device.clone(),kind.clone());{
   let mut entries=entries().lock().map_err(|_|unavailable())?;entries.retain(|_,s|s.retain_until>now);
@@ -52,5 +56,5 @@ pub(crate) async fn presence_visible(tx:&tokio_postgres::Transaction<'_>,viewer:
  OR EXISTS(SELECT 1 FROM join_requests j JOIN scopes s ON s.id=j.scope_id JOIN invitations i ON i.scope_id=j.scope_id AND i.verifier=j.verifier
  WHERE j.identity_id=$1 AND s.owner_identity=$2 AND NOT s.deleted AND j.status='pending' AND NOT i.revoked AND NOT i.removed
  AND (i.expires IS NULL OR i.expires>extract(epoch FROM now())))",&[identity,viewer]).await.map_err(|_|unavailable())?.get::<_,bool>(0);
- if visible{Ok(())}else{Err(forbidden())}
+ if visible{Ok(())}else{Err(Error(axum::http::StatusCode::FORBIDDEN,"PRESENCE_NOT_VISIBLE"))}
 }

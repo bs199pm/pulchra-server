@@ -78,7 +78,7 @@ pub fn attach(app: Router, dir: &Path) -> Result<Router, &'static str> {
     let service = Arc::new(Service {
         identity,
         pending: Mutex::default(),
-        app: app.clone(),
+        app: app.clone().layer(axum::middleware::from_fn(crate::admission::diagnose)),
     });
     let routes = Router::new()
         .route(
@@ -171,6 +171,10 @@ async fn request(State(s): State<Arc<Service>>, bytes: Bytes) -> Result<Response
         .body(Body::from(Bytes::from(clear).slice(split + 1..)))
         .map_err(|_| BAD)?;
     let res = s.app.clone().oneshot(req).await.map_err(|_| BUSY)?;
+    let mut outer = Response::builder();
+    if let Some(id) = res.headers().get("x-pulchra-request-id") {
+        outer = outer.header("x-pulchra-request-id", id);
+    }
     let status = res.status().as_u16().to_be_bytes();
     let events = res
         .headers()
@@ -204,7 +208,7 @@ async fn request(State(s): State<Arc<Service>>, bytes: Bytes) -> Result<Response
             frame.extend(record);
             Ok::<_, std::io::Error>(frame)
         });
-    Ok(Response::builder()
+    Ok(outer
         .header("cache-control", "no-store")
         .header("x-accel-buffering", "no")
         .body(Body::from_stream(frames))

@@ -238,7 +238,8 @@ async fn run() -> Result<(), &'static str> {
         .layer(axum::Extension(changes.clone()))
         .with_state(Arc::new(config));
     let app = route_identity::attach(app, &maintenance_config.blob_dir)?
-        .layer(axum::middleware::from_fn(admission::limit));
+        .layer(axum::middleware::from_fn(admission::limit))
+        .layer(axum::middleware::from_fn(admission::diagnose));
     tokio::spawn(async {loop{tokio::time::sleep(std::time::Duration::from_secs(5)).await;admission::snapshot();}});
     tokio::spawn(async move {
         loop {

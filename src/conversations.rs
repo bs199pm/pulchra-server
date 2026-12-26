@@ -270,6 +270,9 @@ pub(crate) async fn apply_operation(config:&Config,headers:&HeaderMap,request:En
             crate::invites::apply(&tx,&scope,&identity,&input.device,kind,payload).await?;
             if kind=="invite.decide" && payload.get(&3)==Some(&V::Bool(true)) {
                 let recipient=fixed(&payload[&1])?;
+                if !matches!(payload.get(&4),Some(V::Map(_))){
+                    crate::notifications::record(tx,&fixed(&payload[&0])?,&identity,&input.device,&operation,"community_join_approved").await?;
+                }
                 tx.execute("INSERT INTO recipient_packages(scope_id,device_id,sequence,key_epoch) VALUES($1,$2,$3,$4)",&[&scope,&recipient,&receipt.sequence,&receipt.epoch]).await.map_err(|_|unavailable())?;
             }
             if kind=="invite.decide" {if let Some(V::Map(grant))=payload.get(&4){

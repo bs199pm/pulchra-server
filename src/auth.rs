@@ -9,7 +9,20 @@ use tokio_postgres::Transaction;
 
 pub(crate) struct Error(pub(crate) StatusCode,pub(crate) &'static str);
 impl IntoResponse for Error {
-    fn into_response(self)->Response { (self.0,Json(json!({"error":self.1}))).into_response() }
+    fn into_response(self)->Response {
+        // Uppercase diagnostic codes are private. Keep the existing wire errors.
+        let public = if self.1.starts_with(|c:char| c.is_ascii_uppercase()) {
+            match self.0 {
+                StatusCode::FORBIDDEN => "forbidden",
+                StatusCode::BAD_REQUEST => "invalid_request",
+                StatusCode::CONFLICT => "conflict",
+                _ => "unavailable",
+            }
+        } else { self.1 };
+        let mut response = (self.0,Json(json!({"error":public}))).into_response();
+        response.extensions_mut().insert(crate::admission::Reason(self.1));
+        response
+    }
 }
 pub(crate) fn invalid()->Error { Error(StatusCode::BAD_REQUEST,"invalid_request") }
 pub(crate) fn unauthorized()->Error { Error(StatusCode::UNAUTHORIZED,"authentication") }

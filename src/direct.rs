@@ -13,9 +13,9 @@ pub async fn access(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>,needed:i64
     let row=tx.query_one("SELECT kind,owner_identity FROM scopes WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?;let kind:String=row.get(0);if kind=="community"{return Ok(());}let owner:Vec<u8>=row.get(1);
     if kind=="post"{return crate::posts::access(tx,scope,actor).await;}
     if kind=="profile"{return crate::profile_chat::access(tx,scope,actor,needed).await;}
-    let accepted:bool=tx.query_opt("SELECT accepted FROM memberships WHERE scope_id=$1 AND identity_id=$2",&[scope,actor]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?.get(0);if needed&2!=0&&!accepted{return Err(forbidden());}
+    let accepted:bool=tx.query_opt("SELECT accepted FROM memberships WHERE scope_id=$1 AND identity_id=$2",&[scope,actor]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?.get(0);if needed&2!=0&&!accepted{return Err(Error(axum::http::StatusCode::FORBIDDEN,"DM_MEMBERSHIP_PENDING"));}
     let targets=if kind=="direct"{tx.query("SELECT identity_id FROM memberships WHERE scope_id=$1 ORDER BY identity_id LIMIT 2",&[scope]).await.map_err(|_|unavailable())?.iter().map(|r|r.get::<_,Vec<u8>>(0)).collect()}else{vec![owner]};
-    for target in targets{social::pair_lock(tx,actor,&target,false).await?;if social::blocked(tx,actor,&target).await?{return Err(forbidden());}}Ok(())
+    for target in targets{social::pair_lock(tx,actor,&target,false).await?;if social::blocked(tx,actor,&target).await?{return Err(Error(axum::http::StatusCode::FORBIDDEN,"DM_PAIR_BLOCKED"));}}Ok(())
 }
 pub async fn kind_gate(tx:&Transaction<'_>,scope:&Vec<u8>,operation:&str)->Result<(),Error>{
     let row=tx.query_one("SELECT kind,archived_direct FROM scopes WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?;
