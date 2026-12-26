@@ -12,7 +12,7 @@ fn human(prefix:&str,value:Vec<u8>)->Result<String,Error>{Ok(human_id(prefix,&va
 async fn eligible(tx:&Transaction<'_>,scope:&Vec<u8>,sender:&Vec<u8>,sender_device:&Vec<u8>,recipient:&Vec<u8>,recipient_device:&Vec<u8>)->Result<(),Error>{
  let root=crate::channels::lock(tx,scope,false).await?;
  crate::channels::require_device(tx,scope,&root,sender,sender_device,1).await?;
- let row=tx.query_one("SELECT kind,owner_identity FROM scopes WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?;
+ let row=tx.query_opt("SELECT kind,owner_identity FROM scopes WHERE id=$1 AND NOT archived_direct",&[scope]).await.map_err(|_|unavailable())?.ok_or_else(denied)?;
  if !matches!(row.get::<_,String>(0).as_str(),"direct"|"group")||row.get::<_,Vec<u8>>(1)!=*sender||sender==recipient{return Err(denied())}
  for (identity,device) in [(sender,sender_device),(recipient,recipient_device)]{
   if tx.query_opt("SELECT d.id FROM devices d JOIN accounts a ON a.id=d.identity_id WHERE d.id=$1 AND d.identity_id=$2 AND d.active AND a.active",&[device,identity]).await.map_err(|_|unavailable())?.is_none(){return Err(denied())}

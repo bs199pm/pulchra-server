@@ -18,7 +18,9 @@ pub async fn access(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>,needed:i64
     for target in targets{social::pair_lock(tx,actor,&target,false).await?;if social::blocked(tx,actor,&target).await?{return Err(forbidden());}}Ok(())
 }
 pub async fn kind_gate(tx:&Transaction<'_>,scope:&Vec<u8>,operation:&str)->Result<(),Error>{
-    let kind:String=tx.query_one("SELECT kind FROM scopes WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?.get(0);
+    let row=tx.query_one("SELECT kind,archived_direct FROM scopes WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?;
+    let kind:String=row.get(0);
+    if row.get::<_,bool>(1) && matches!(operation,"dm.invite"|"message.append"|"message.reply"){return Err(forbidden());}
     if kind=="post"{if !matches!(operation,"post.create"|"post.join"|"post.audience"|"post.share"|"message.append"|"message.edit"|"message.delete"|"message.react"|"message.pin"|"community.delete")&&!operation.starts_with("blob.")&&!operation.starts_with("key."){return Err(invalid());}return Ok(());}
     if kind!="community"&&operation.starts_with("bot."){return Err(invalid());}
     if operation.starts_with("post."){return Err(invalid());}
@@ -38,9 +40,18 @@ pub async fn invite(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>,target:&Ve
 }
 pub async fn inspect(State(config):State<Arc<Config>>,headers:HeaderMap,Path(scope):Path<String>)->Result<Json<Value>,Error>{
     let scope=parse_id("scope_",&scope).map_err(|_|invalid())?.to_vec();let mut connection=storage::connect_ready(&config).await.map_err(|_|unavailable())?;let tx=connection.client.transaction().await.map_err(|_|unavailable())?;let actor=auth::authenticate(&tx,&config,&headers).await?;let root=channels::lock(&tx,&scope,false).await?;channels::require_device(&tx,&scope,&root,&actor.identity.to_vec(),&actor.device.to_vec(),1).await?;
-    let row=tx.query_one("SELECT kind,revision,key_epoch FROM scopes WHERE id=$1",&[&scope]).await.map_err(|_|unavailable())?;let kind:String=row.get(0);if kind=="community"{return Err(invalid());}
+    let row=tx.query_one("SELECT kind,revision,key_epoch,archived_direct FROM scopes WHERE id=$1",&[&scope]).await.map_err(|_|unavailable())?;let kind:String=row.get(0);if kind=="community"{return Err(invalid());}
     let rows=tx.query("SELECT identity_id,role,accepted,ignored_at FROM memberships WHERE scope_id=$1 ORDER BY identity_id LIMIT 200",&[&scope]).await.map_err(|_|unavailable())?;let mut members=Vec::new();for row in rows{let id:Vec<u8>=row.get(0);members.push(json!({"identityId":human_id("pid_",&id.as_slice().try_into().map_err(|_|unavailable())?),"role":row.get::<_,String>(1),"accepted":row.get::<_,bool>(2),"ignoredAt":row.get::<_,Option<i64>>(3).map(|n|n.to_string())}));}
-    let result=json!({"kind":kind,"revision":row.get::<_,i64>(1).to_string(),"keyEpoch":row.get::<_,i64>(2).to_string(),"members":members});tx.commit().await.map_err(|_|unavailable())?;Ok(Json(result))
+    // Account deletion changes the roster without a signed DM event. Version
+    // this terminal catalog view separately from the verified event sequence.
+    // The survivor owns the local view only. No server permissions change.
+    let mut revision=row.get::<_,i64>(1);
+    if row.get::<_,bool>(3) {
+        if members.len()!=1{return Err(conflict());}
+        members[0]["role"]=json!("owner");
+        revision=revision.checked_add(1).ok_or_else(conflict)?;
+    }
+    let result=json!({"kind":kind,"revision":revision.to_string(),"keyEpoch":row.get::<_,i64>(2).to_string(),"members":members});tx.commit().await.map_err(|_|unavailable())?;Ok(Json(result))
 }
 
 fn invite_policy(value:&V)->Result<Option<i64>,Error>{

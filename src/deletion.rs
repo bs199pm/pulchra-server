@@ -89,6 +89,10 @@ pub async fn account(State(config):State<Arc<Config>>,headers:HeaderMap,request:
             }
         }
         crate::removal::remove_membership(&tx,&scope,&identity).await?;
+        if kind=="direct" {
+            tx.execute("UPDATE scopes SET archived_direct=true WHERE id=$1 AND EXISTS
+                (SELECT 1 FROM memberships WHERE scope_id=$1 AND accepted)",&[&scope]).await.map_err(|_|unavailable())?;
+        }
     }
     let next=revision.checked_add(1).ok_or_else(conflict)?;
     tx.execute("INSERT INTO account_tombstones(identity_id,request_digest,revision) VALUES($1,$2,$3)",&[&identity,&hash,&next]).await.map_err(|_|unavailable())?;
