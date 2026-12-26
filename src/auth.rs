@@ -14,7 +14,8 @@ impl IntoResponse for Error {
 pub(crate) fn invalid()->Error { Error(StatusCode::BAD_REQUEST,"invalid_request") }
 pub(crate) fn unauthorized()->Error { Error(StatusCode::UNAUTHORIZED,"authentication") }
 pub(crate) fn unavailable()->Error { Error(StatusCode::SERVICE_UNAVAILABLE,"unavailable") }
-pub(crate) fn now()->Result<i64,Error> { Ok(SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|unavailable())?.as_secs() as i64) }
+fn now_ms()->Result<i64,Error> { Ok(SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|unavailable())?.as_millis() as i64) }
+pub(crate) fn now()->Result<i64,Error> { Ok(now_ms()?/1000) }
 fn random()->Result<Vec<u8>,Error> { let mut bytes=vec![0;32];getrandom::fill(&mut bytes).map_err(|_|unavailable())?;Ok(bytes) }
 pub(crate) fn bytes(text:&str,size:Option<usize>)->Result<Vec<u8>,Error> {
     let bytes=STANDARD.decode(text).map_err(|_|invalid())?;
@@ -55,9 +56,9 @@ pub(crate) struct SessionRequest { resume_ticket:Option<String>,version:u32,chal
 
 pub(crate) async fn challenge(State(config):State<Arc<Config>>,request:Result<Json<ChallengeRequest>,JsonRejection>)->Result<Json<Value>,Error> {
     let Json(request)=request.map_err(|_|invalid())?;
-    if request.version!=1 || !matches!(request.purpose.as_str(),"enroll"|"session"|"device") { return Err(invalid()); }
+    if !matches!(request.version,1|2) || !matches!(request.purpose.as_str(),"enroll"|"session"|"device") { return Err(invalid()); }
     let (identity,device)=ids(&request.identity_id,&request.device_id)?;
-    let current=now()?;let expires=current+i64::from(config.challenge_ttl_seconds);let id=random()?;let nonce=random()?;
+    let issued=now_ms()?;let current=issued/1000;let expires=current+i64::from(config.challenge_ttl_seconds);let id=random()?;let nonce=random()?;
     let mut connection=storage::connect_ready(&config).await.map_err(|_|unavailable())?;
     let tx=connection.client.transaction().await.map_err(|_|unavailable())?;
     // A bounded allocation gate, not a lock on message streams.
@@ -67,8 +68,10 @@ pub(crate) async fn challenge(State(config):State<Arc<Config>>,request:Result<Js
     if count>=4096 { return Err(Error(StatusCode::TOO_MANY_REQUESTS,"limited")); }
     tx.execute("INSERT INTO auth_challenges VALUES($1,$2,$3,$4,$5,$6)",&[&id,&nonce,&identity,&device,&request.purpose,&expires]).await.map_err(|_|unavailable())?;
     tx.commit().await.map_err(|_|unavailable())?;
-    Ok(Json(json!({"version":1,"challengeId":STANDARD.encode(id),"nonce":STANDARD.encode(nonce),
-        "networkId":config.network_id,"origin":config.public_origin,"purpose":request.purpose,"expiresAt":expires.to_string()})))
+    let mut response=json!({"version":1,"challengeId":STANDARD.encode(id),"nonce":STANDARD.encode(nonce),
+        "networkId":config.network_id,"origin":config.public_origin,"purpose":request.purpose,"expiresAt":expires.to_string()});
+    if request.version==2 {response["issuedAtMs"]=json!(issued.to_string());}
+    Ok(Json(response))
 }
 
 pub(crate) async fn proof_input(tx:&Transaction<'_>,config:&Config,id:&[u8],purpose:&str,identity:&[u8],device:&[u8],certificate:&[u8])->Result<Vec<u8>,Error> {
