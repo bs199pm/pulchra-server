@@ -62,10 +62,36 @@ pub async fn apply(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>,device:&Vec
    if old.is_none() && tx.query_one("SELECT count(*) FROM category_overwrites WHERE scope_id=$1 AND group_id=$2",&[scope,&group]).await.map_err(|_|unavailable())?.get::<_,i64>(0)>=256{return Err(invalid())}
    tx.execute("INSERT INTO category_overwrites VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(scope_id,group_id,subject_kind,subject_id) DO UPDATE SET allow_bits=$5,deny_bits=$6",&[scope,&group,&kind,&subject,&allow,&deny]).await.map_err(|_|unavailable())?;
   }
-  for child in children{
-   let id:Vec<u8>=child.get(0);
-   if allow|deny==0{tx.execute("DELETE FROM channel_overwrites WHERE scope_id=$1 AND subject_kind=$2 AND subject_id=$3",&[&id,&kind,&subject]).await.map_err(|_|unavailable())?;}
-   else{tx.execute("INSERT INTO channel_overwrites(scope_id,subject_kind,subject_id,allow_bits,deny_bits) VALUES($1,$2,$3,$4,$5) ON CONFLICT(scope_id,subject_kind,subject_id) DO UPDATE SET allow_bits=$4,deny_bits=$5",&[&id,&kind,&subject,&allow,&deny]).await.map_err(|_|unavailable())?;}
+  let ids=children.into_iter().map(|r|r.get::<_,Vec<u8>>(0)).collect::<Vec<_>>();
+  if allow|deny==0{
+   tx.execute("DELETE FROM channel_overwrites WHERE scope_id=ANY($1::bytea[]) AND subject_kind=$2 AND subject_id=$3",&[&ids,&kind,&subject]).await.map_err(|_|unavailable())?;
+  }else{
+   tx.execute("INSERT INTO channel_overwrites(scope_id,subject_kind,subject_id,allow_bits,deny_bits,pending_view)
+      SELECT s.id,$2,$3,$4,$5,s.community_channel_key IS NULL AND $2::smallint=2 AND ($4::bigint & 1)=1
+      AND NOT EXISTS(SELECT 1 FROM channel_audience a WHERE a.scope_id=s.id AND a.identity_id=$3)
+      FROM scopes s WHERE s.id=ANY($1::bytea[])
+      ON CONFLICT(scope_id,subject_kind,subject_id) DO UPDATE SET allow_bits=$4,deny_bits=$5,pending_view=excluded.pending_view",
+      &[&ids,&kind,&subject,&allow,&deny]).await.map_err(|_|unavailable())?;
+  }
+  if kind==1 && allow&permissions::VIEW==0 && (deny&permissions::VIEW!=0 || old.as_ref().is_some_and(|r|r.get::<_,i64>(0)&permissions::VIEW!=0)){
+   // Only the final VIEW grant matters. Keep creators and independent
+   // member/role grants, even when the removed role covers many readers.
+   tx.execute(concat!("DELETE FROM channel_audience a USING scopes s,role_assignments ra
+       WHERE s.id=ANY($1::bytea[]) AND s.community_channel_key IS NULL AND s.kind='community' AND a.scope_id=s.id
+       AND ra.scope_id=s.parent_id AND ra.role_id=$2 AND ra.identity_id=a.identity_id
+       AND NOT EXISTS(SELECT 1 FROM report_cases WHERE discussion_scope_id=s.id)
+       AND NOT EXISTS(SELECT 1 FROM operation_receipts r WHERE r.scope_id=s.id AND r.sequence=1 AND r.identity_id=a.identity_id)
+       AND NOT EXISTS(SELECT 1 FROM channel_overwrites o WHERE o.scope_id=s.id AND o.subject_kind=2 AND o.subject_id=a.identity_id AND (o.allow_bits & 1)=1)
+       AND NOT ",channels::implicit_view!("a.identity_id")," AND NOT ",channels::role_view!("a.identity_id")),&[&ids,&subject]).await.map_err(|_|unavailable())?;
+  }
+  if kind==2 && allow&permissions::VIEW==0 && (deny&permissions::VIEW!=0 || old.as_ref().is_some_and(|r|r.get::<_,i64>(0)&permissions::VIEW!=0)){
+   // Remove access immediately. The outstanding device grants keep writes
+   // blocked until a surviving reader has applied the signed category change.
+   tx.execute(concat!("DELETE FROM channel_audience a USING scopes s
+       WHERE s.id=ANY($1::bytea[]) AND s.community_channel_key IS NULL AND a.scope_id=s.id AND a.identity_id=$2
+       AND NOT EXISTS(SELECT 1 FROM report_cases WHERE discussion_scope_id=s.id)
+       AND NOT EXISTS(SELECT 1 FROM operation_receipts r WHERE r.scope_id=s.id AND r.sequence=1 AND r.identity_id=$2)
+       AND NOT ",channels::implicit_view!("a.identity_id")," AND NOT ",channels::role_view!("$2")),&[&ids,&subject]).await.map_err(|_|unavailable())?;
   }
   return Ok(())
  }

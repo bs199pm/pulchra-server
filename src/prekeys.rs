@@ -9,39 +9,106 @@ use serde_json::{Value,json};
 use std::sync::Arc;
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
-pub(crate) struct Offer { record:String,ed25519:String,ml_dsa65:String,anonymous_proof:Option<auth::Proof>,channel_scope:Option<String> }
+pub(crate) struct Offer { record:String,ed25519:String,ml_dsa65:String,anonymous_proof:Option<auth::Proof> }
 fn forbidden()->Error {Error(StatusCode::FORBIDDEN,"forbidden")}
 fn conflict()->Error {Error(StatusCode::CONFLICT,"conflict")}
 fn fixed(v:&V)->Result<Vec<u8>,Error> {match v {V::Bytes(v) if v.len()==32=>Ok(v.clone()),_=>Err(invalid())}}
 
-pub(crate) async fn community_destination(State(config):State<Arc<Config>>,headers:HeaderMap,Json(request):Json<Offer>)->Result<StatusCode,Error>{
+// The snapshot never changes membership, the ordered stream or rules acceptance.
+pub(crate) async fn community_presentation(State(config):State<Arc<Config>>,headers:HeaderMap,Json(request):Json<Offer>)->Result<StatusCode,Error>{
     let record=auth::bytes(&request.record,None)?;
     let ed=auth::bytes(&request.ed25519,Some(64))?;
     let ml=auth::bytes(&request.ml_dsa65,Some(3309))?;
-    let V::Array(v)=decode(&record,DecodeLimits::bounded(4096)).map_err(|_|invalid())? else{return Err(invalid())};
-    if v.len()!=8||v[0]!=V::Text("pulchra:community-destination:v1".into())||v[1]!=V::Unsigned(1)
-        ||v[2]!=V::Bytes(auth::network(&config).to_vec())||v[3]!=V::Text(config.public_origin.clone())
-        ||!matches!(&v[7],V::Bytes(b) if b.len()<=2048){return Err(invalid())}
-    let scope=fixed(&v[4])?;let device=fixed(&v[5])?;let epoch=crate::conversations::counter(&v[6])?;
+    let V::Array(v)=decode(&record,DecodeLimits::bounded(65536)).map_err(|_|invalid())? else{return Err(invalid())};
+    if v.len()!=9||v[0]!=V::Text("pulchra:community-presentation:v1".into())
+        ||v[1]!=V::Bytes(auth::network(&config).to_vec())||v[2]!=V::Text(config.public_origin.clone())
+        ||!matches!(&v[7],V::Bytes(b) if b.len()==12)||!matches!(&v[8],V::Bytes(b) if b.len()>=16){return Err(invalid())}
+    let scope=fixed(&v[3])?;let epoch=crate::conversations::counter(&v[4])?;
+    let owner=fixed(&v[5])?;let device=fixed(&v[6])?;
     let mut db=storage::connect_ready(&config).await.map_err(|_|unavailable())?;
     let tx=db.client.transaction().await.map_err(|_|unavailable())?;
     let actor=auth::authenticate(&tx,&config,&headers).await?;
-    if !actor.scopes.contains(&1)||actor.device.as_slice()!=device{return Err(forbidden())}
+    if epoch<2||!actor.scopes.contains(&1)||actor.identity.as_slice()!=owner||actor.device.as_slice()!=device{return Err(forbidden())}
     actor.signing.verify(&record,&ed,&ml).map_err(|_|auth::unauthorized())?;
     let root=crate::channels::lock(&tx,&scope,false).await?;
+    crate::channels::require_device(&tx,&scope,&root,&owner,&device,1).await?;
     if root!=scope{return Err(forbidden())}
-    crate::channels::require_device(&tx,&scope,&root,&actor.identity.to_vec(),&device,1).await?;
-    if tx.execute("INSERT INTO community_destinations SELECT id,$2,key_epoch,$4,$5,$6 FROM scopes
-        WHERE id=$1 AND kind='community' AND key_epoch=$3
-        ON CONFLICT(scope_id,device_id) DO UPDATE SET epoch=excluded.epoch,record=excluded.record,ed=excluded.ed,ml=excluded.ml
-        WHERE community_destinations.epoch<excluded.epoch OR community_destinations.record=excluded.record",
-        &[&scope,&device,&epoch,&record,&ed,&ml]).await.map_err(|_|unavailable())?!=1{return Err(conflict())}
-    tx.query("SELECT pg_notify('pulchra_scope_change',encode($1::bytea,'hex')) WHERE $3::bigint>1
-        AND NOT EXISTS(SELECT 1 FROM recipient_packages WHERE scope_id=$1 AND device_id=$2 AND key_epoch=$3)",
-        &[&scope,&device,&epoch]).await.map_err(|_|unavailable())?;
+    let n=tx.execute("INSERT INTO community_presentation(scope_id,epoch,record,ed,ml) SELECT id,key_epoch,$4,$5,$6 FROM scopes
+        WHERE id=$1 AND kind='community' AND owner_identity=$2 AND key_epoch=$3
+        ON CONFLICT(scope_id) DO UPDATE SET epoch=excluded.epoch,record=excluded.record,ed=excluded.ed,ml=excluded.ml
+        WHERE community_presentation.epoch<excluded.epoch",
+        &[&scope,&owner,&epoch,&record,&ed,&ml]).await.map_err(|_|unavailable())?;
+    if n==0{return Err(conflict())}
+    tx.query("SELECT pg_notify('pulchra_scope_change',encode($1::bytea,'hex'))",&[&scope]).await.map_err(|_|unavailable())?;
     tx.commit().await.map_err(|_|unavailable())?;
     Ok(StatusCode::NO_CONTENT)
 }
+
+pub(crate) async fn community_destination(State(config):State<Arc<Config>>,headers:HeaderMap,Json(requests):Json<Vec<Offer>>)->Result<StatusCode,Error>{
+    // A catalog page is one transaction. Keep the signed proof for each
+    // independent MLS admission and never reuse a KeyPackage across groups.
+    if !(1..=32).contains(&requests.len()){return Err(invalid())}
+    let mut db=storage::connect_ready(&config).await.map_err(|_|unavailable())?;
+    let tx=db.client.transaction().await.map_err(|_|unavailable())?;
+    let actor=auth::authenticate(&tx,&config,&headers).await?;
+    if !actor.scopes.contains(&1){return Err(forbidden())}
+    let device=actor.device.to_vec();
+    let identity=actor.identity.to_vec();
+    let mut batch=std::collections::BTreeMap::new();
+    for request in requests{
+        let record=auth::bytes(&request.record,None)?;
+        let ed=auth::bytes(&request.ed25519,Some(64))?;
+        let ml=auth::bytes(&request.ml_dsa65,Some(3309))?;
+        let V::Array(v)=decode(&record,DecodeLimits::bounded(16384)).map_err(|_|invalid())? else{return Err(invalid())};
+        if v.len()!=11||v[0]!=V::Text("pulchra:server-operation:v1".into())||v[1]!=V::Unsigned(1)
+            ||v[2]!=V::Bytes(auth::network(&config).to_vec())||v[3]!=V::Text(config.public_origin.clone())
+            ||v[7]!=V::Text("mls.request".into())||v[9]!=V::Null||!matches!(&v[10],V::Bytes(b) if !b.is_empty()&&b.len()<=8192 && v[4]==V::Bytes(digest(&[b]).to_vec())){return Err(invalid())}
+        if device!=fixed(&v[6])?||identity!=fixed(&v[5])?{return Err(forbidden())}
+        actor.signing.verify(&record,&ed,&ml).map_err(|_|auth::unauthorized())?;
+        if batch.insert(fixed(&v[8])?,(record,ed,ml)).is_some(){return Err(invalid())}
+    }
+    let mut scopes=Vec::new();let mut records=Vec::new();let mut eds=Vec::new();let mut mls=Vec::new();
+    for (scope,(record,ed,ml)) in batch{scopes.push(scope);records.push(record);eds.push(ed);mls.push(ml);}
+    let root=crate::channels::lock(&tx,&scopes[0],false).await?;
+    crate::channels::require_device(&tx,&root,&root,&identity,&device,1).await?;
+    // Lock parent first and children in canonical order. A lost permission
+    // between listing and submission only drops that channel.
+    tx.query("SELECT id FROM scopes WHERE parent_id=$1 AND id=ANY($2::bytea[]) ORDER BY id FOR SHARE",&[&root,&scopes]).await.map_err(|_|unavailable())?;
+    tx.query(concat!("WITH queued AS (
+        INSERT INTO community_destinations(scope_id,device_id,epoch,record,ed,ml)
+        SELECT s.id,$2,m.admitted_sequence,b.record,b.ed,b.ml
+        FROM unnest($4::bytea[],$5::bytea[],$6::bytea[],$7::bytea[]) b(id,record,ed,ml)
+        JOIN scopes s ON s.id=b.id JOIN memberships m ON m.scope_id=$1 AND m.identity_id=$3
+        WHERE s.kind='community' AND NOT s.deleted AND (s.id=$1 OR (s.parent_id=$1 AND s.community_channel_key IS NULL
+          AND NOT EXISTS(SELECT 1 FROM report_cases WHERE discussion_scope_id=s.id) AND ",crate::channels::private_candidate!("$3"),"))
+        AND NOT EXISTS(SELECT 1 FROM recipient_packages p WHERE p.scope_id=s.id AND p.device_id=$2 AND (s.parent_id IS NOT NULL OR p.sequence>=m.admitted_sequence))
+        ORDER BY s.id
+        ON CONFLICT(scope_id,device_id) DO UPDATE SET epoch=excluded.epoch,record=excluded.record,ed=excluded.ed,ml=excluded.ml
+        WHERE community_destinations.epoch<excluded.epoch OR (community_destinations.epoch=excluded.epoch AND community_destinations.record<>excluded.record)
+        RETURNING scope_id)
+        SELECT pg_notify('pulchra_scope_change',encode(scope_id,'hex')) FROM queued"),
+        &[&root,&device,&identity,&scopes,&records,&eds,&mls]).await.map_err(|_|unavailable())?;
+    tx.commit().await.map_err(|_|unavailable())?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// Devices request one admission per membership. Supply the signed KeyPackage
+// and its certificate to a current leaf, without disclosing profile metadata.
+pub(crate) async fn next_device(tx:&tokio_postgres::Transaction<'_>,scope:&[u8])->Result<Option<Vec<u8>>,Error>{
+    let row=tx.query_opt(concat!("SELECT q.record,q.ed,q.ml,d.certificate,a.root_ed,a.root_ml
+        FROM community_destinations q JOIN devices d ON d.id=q.device_id AND d.active
+        JOIN accounts a ON a.id=d.identity_id AND a.active
+        JOIN scopes s ON s.id=q.scope_id AND s.kind='community' AND NOT s.deleted
+          JOIN memberships m ON m.scope_id=COALESCE(s.parent_id,s.id) AND m.identity_id=d.identity_id AND m.admitted_sequence=q.epoch
+        WHERE q.scope_id=$1 AND (s.parent_id IS NULL OR (s.community_channel_key IS NULL
+              AND NOT EXISTS(SELECT 1 FROM report_cases WHERE discussion_scope_id=s.id) AND
+              ",crate::channels::private_candidate!("d.identity_id"),"))
+          AND NOT EXISTS(SELECT 1 FROM recipient_packages p WHERE p.scope_id=q.scope_id AND p.device_id=q.device_id AND (s.parent_id IS NOT NULL OR p.sequence>=m.admitted_sequence))
+        ORDER BY q.device_id LIMIT 1"),&[&scope]).await.map_err(|_|unavailable())?;
+    let Some(row)=row else{return Ok(None)};
+    Ok(Some(pulchra_server::wire::encode(&V::Array((0usize..6).map(|i|V::Bytes(row.get(i))).collect()),DecodeLimits::bounded(32768)).map_err(|_|unavailable())?))
+}
+
 pub(crate) async fn publish(State(config):State<Arc<Config>>,headers:HeaderMap,request:Result<Json<Offer>,JsonRejection>)->Result<(StatusCode,Json<Value>),Error> {
     let Json(request)=request.map_err(|_|invalid())?;
     let record=auth::bytes(&request.record,None)?;let ed=auth::bytes(&request.ed25519,Some(64))?;let ml=auth::bytes(&request.ml_dsa65,Some(3309))?;
@@ -88,15 +155,6 @@ pub(crate) async fn publish(State(config):State<Arc<Config>>,headers:HeaderMap,r
         if limits.get::<_,i64>(0)>=256 || limits.get::<_,i64>(1)>=256{return Err(Error(StatusCode::TOO_MANY_REQUESTS,"limited"));}
         tx.execute("UPDATE prekey_offers SET record=NULL,ed_signature=NULL,ml_signature=NULL,command_window=NULL WHERE owner_device=$1 AND expires_at<=$2 AND record IS NOT NULL",&[&owner,&current]).await.map_err(|_|unavailable())?;
         tx.execute("INSERT INTO prekey_offers(id,owner_device,recipient_device,record,ed_signature,ml_signature,expires_at,request_digest,issued_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",&[&id,&owner,&recipient,&record,&ed,&ml,&expires,&fingerprint,&current]).await.map_err(|_|unavailable())?;
-        if let Some(channel)=&request.channel_scope{
-            if request.anonymous_proof.is_some()||report_context.is_some(){return Err(invalid())}
-            let scope=parse_id("scope_",channel).map_err(|_|invalid())?.to_vec();
-            let root=crate::channels::lock(&tx,&scope,false).await?;
-            crate::channels::require_device(&tx,&scope,&root,&identity,&owner,1).await?;
-            let (bot,_)=crate::channels::bot_creator(&tx,&scope,&root).await?.ok_or_else(forbidden)?;
-            if bot!=recipient{return Err(forbidden())}
-            tx.query_one("SELECT pg_notify('pulchra_device_scope',encode($1::bytea,'hex')||':'||encode($2::bytea,'hex'))",&[&bot,&scope]).await.map_err(|_|unavailable())?;
-        }
         tx.query("SELECT pg_notify('pulchra_prekey_change',encode($1::bytea,'hex')) WHERE EXISTS
             (SELECT 1 FROM channel_overwrites WHERE pending_view AND subject_kind=2 AND subject_id=$2)",&[&recipient,&identity]).await.map_err(|_|unavailable())?;
         // A post join can wake the author before the reader's offer exists.

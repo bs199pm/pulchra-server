@@ -16,16 +16,57 @@ fn optional_blob(value:&V)->Result<Option<Vec<u8>>,Error>{if matches!(value,V::N
 pub fn validate(kind:&str,payload:&BTreeMap<u64,V>)->Result<(),Error>{
     match kind {
         "channel.anonymous"=>fields(payload,0)?,
-        "channel.placement"=>{if !matches!(payload.len(),2|4)||payload.get(&2).is_some_and(|v|!matches!(v,V::Bool(_))||payload.get(&0)==Some(&V::Null)){return Err(invalid())}fields(payload,payload.len() as u64)?;if payload[&0]!=V::Null{crate::channel_groups::id(&payload[&0])?;}if counter(&payload[&1])?>10000{return Err(invalid())}},
-        "channel.metadata"=>{if !matches!(payload.len(),1|3|4|5){return Err(invalid())}fields(payload,payload.len() as u64)?;match &payload[&0]{V::Bytes(bytes) if !bytes.is_empty()&&bytes.len()<=16384=>{},_=>return Err(invalid())}if payload.len()>=3{let icon=optional_blob(&payload[&1])?;let still=optional_blob(&payload[&2])?;if still.is_some()&&(icon.is_none()||icon==still){return Err(invalid())}}if payload.len()>=4{slowmode(&payload[&3])?;}if payload.len()==5&&!matches!(payload[&4],V::Bool(_)){return Err(invalid())}},
+        "channel.placement"=>{
+            let base=payload.range(..5).map(|(&k,v)|(k,v.clone())).collect::<std::collections::BTreeMap<_,_>>();
+            if payload.len()!=base.len()+usize::from(payload.contains_key(&5)){return Err(invalid())}
+            let payload=&base;
+            if !matches!(payload.len(),2|4)||payload.get(&2).is_some_and(|v|!matches!(v,V::Bool(_))||payload.get(&0)==Some(&V::Null)){return Err(invalid())}fields(payload,payload.len() as u64)?;if payload[&0]!=V::Null{crate::channel_groups::id(&payload[&0])?;}if counter(&payload[&1])?>10000{return Err(invalid())}},
+        "channel.metadata"=>{if !matches!(payload.len(),1|3|4|5|6){return Err(invalid())}fields(payload,payload.len() as u64)?;match &payload[&0]{V::Bytes(bytes) if !bytes.is_empty()&&bytes.len()<=16384=>{},_=>return Err(invalid())}if payload.len()>=3{let icon=optional_blob(&payload[&1])?;let still=optional_blob(&payload[&2])?;if still.is_some()&&(icon.is_none()||icon==still){return Err(invalid())}}if payload.len()>=4{slowmode(&payload[&3])?;}if payload.len()==6&&!matches!(payload[&5],V::Null|V::Unsigned(0..=36500)){return Err(invalid())}if payload.len()>=5&&!matches!(payload[&4],V::Bool(_)){return Err(invalid())}},
         "channel.retention"=>{fields(payload,1)?;if counter(&payload[&0])?>36500{return Err(invalid())}},
-        "channel.create"=>{if !matches!(payload.len(),5|6|7|9|10){return Err(invalid())}fields(payload,payload.len() as u64)?;if [5,6].iter().any(|k|payload.get(k).is_some_and(|v|!matches!(v,V::Bool(_)))){return Err(invalid())}fixed(&payload[&0])?;counter(&payload[&1])?;if !matches!(payload[&2],V::Bool(_)){return Err(invalid());}package(&payload[&3])?;package(&payload[&4])?;if payload.len()>=9{if payload[&7]!=V::Null{crate::channel_groups::id(&payload[&7])?;}if counter(&payload[&8])?>10000{return Err(invalid())}}if payload.len()==10{fixed(&payload[&9])?;if payload[&2]!=V::Bool(true)||payload[&5]!=V::Bool(false)||payload[&6]!=V::Bool(false)||payload[&7]!=V::Null{return Err(invalid())}}},
+        "channel.create"=>{if !matches!(payload.len(),5|6|7|9|10){return Err(invalid())}fields(payload,payload.len() as u64)?;if [5,6].iter().any(|k|payload.get(k).is_some_and(|v|!matches!(v,V::Bool(_)))){return Err(invalid())}fixed(&payload[&0])?;counter(&payload[&1])?;if !matches!(payload[&2],V::Bool(_)){return Err(invalid());}package(&payload[&3])?;package(&payload[&4])?;
+        if payload[&2]==V::Bool(true) && !payload.contains_key(&9) &&
+            !matches!(&payload[&4],V::Bytes(b) if b.len()==36 && (b.starts_with(b"MLS1")||b.starts_with(b"MLS2")||b.starts_with(b"MLSG"))){return Err(invalid())}
+        if payload.len()>=9{if payload[&7]!=V::Null{crate::channel_groups::id(&payload[&7])?;}if counter(&payload[&8])?>10000{return Err(invalid())}}if payload.len()==10{fixed(&payload[&9])?;if payload[&2]!=V::Bool(true)||payload[&5]!=V::Bool(false)||payload[&6]!=V::Bool(false)||payload[&7]!=V::Null{return Err(invalid())}}},
         "channel.grant"=>{fields(payload,3)?;fixed(&payload[&0])?;fixed(&payload[&1])?;package(&payload[&2])?;},
-        "channel.overwrite"=>{if !matches!(payload.len(),4|5){return Err(invalid())}fields(payload,payload.len() as u64)?;if let Some(rev)=payload.get(&4){counter(rev)?;}let kind=counter(&payload[&0])?;let subject=fixed(&payload[&1])?;let allow=counter(&payload[&2])?;let deny=counter(&payload[&3])?;
+        "channel.overwrite"=>{if !matches!(payload.len(),4..=7){return Err(invalid())}fields(payload,payload.len() as u64)?;
+            if let Some(rev)=payload.get(&4) && (rev!=&V::Null || payload.len()<6){counter(rev)?;}
+            if payload.contains_key(&5){package(&payload[&5])?;}
+            if payload.contains_key(&6) && (payload[&0]!=V::Unsigned(1)||!matches!(&payload[&6],V::Bytes(mask) if !mask.is_empty())){return Err(invalid())}
+            let kind=counter(&payload[&0])?;let subject=fixed(&payload[&1])?;let allow=counter(&payload[&2])?;let deny=counter(&payload[&3])?;
             if kind>2||(kind==0&&subject!=vec![0;32])||(allow|deny)&!CHANNEL!=0||allow&deny!=0{return Err(invalid());}},
         _=>return Err(invalid()),
     }Ok(())
 }
+
+// Explicit user denial takes precedence over the union of role grants.
+macro_rules! role_view {
+    ($who:literal) => { concat!("(EXISTS(SELECT 1 FROM channel_overwrites co
+        JOIN role_assignments ra ON ra.scope_id=s.parent_id AND ra.role_id=co.subject_id
+        WHERE co.scope_id=s.id AND co.subject_kind=1 AND (co.allow_bits & 1)=1 AND ra.identity_id=", $who, ")
+        AND NOT EXISTS(SELECT 1 FROM channel_overwrites deny WHERE deny.scope_id=s.id AND deny.subject_kind=2
+            AND deny.subject_id=", $who," AND (deny.deny_bits & 1)=1)
+        AND NOT EXISTS(SELECT 1 FROM bot_identities bot WHERE bot.scope_id=s.parent_id AND bot.identity_id=", $who,"))") };
+}
+pub(crate) use role_view;
+
+// A public default survives unless Everyone, an assigned role, or the
+// individual denies View. Explicit grants are evaluated separately.
+macro_rules! implicit_view {
+    ($who:literal) => { concat!("(NOT s.private AND NOT EXISTS(
+        SELECT 1 FROM channel_overwrites rule WHERE rule.scope_id=s.id AND (rule.deny_bits & 1)=1
+        AND (rule.subject_kind=0 OR (rule.subject_kind=2 AND rule.subject_id=", $who, ")
+             OR (rule.subject_kind=1 AND EXISTS(SELECT 1 FROM role_assignments ra WHERE ra.scope_id=s.parent_id
+                 AND ra.role_id=rule.subject_id AND ra.identity_id=", $who,"))))
+        AND NOT EXISTS(SELECT 1 FROM bot_identities bot WHERE bot.scope_id=s.parent_id AND bot.identity_id=", $who,"))") };
+}
+pub(crate) use implicit_view;
+macro_rules! private_candidate {
+    ($who:literal) => { concat!("(EXISTS(SELECT 1 FROM channel_overwrites o WHERE o.scope_id=s.id
+        AND o.subject_kind=2 AND o.subject_id=", $who," AND o.pending_view AND (o.allow_bits & 1)=1)
+        OR EXISTS(SELECT 1 FROM channel_audience current_reader WHERE current_reader.scope_id=s.id AND current_reader.identity_id=", $who,")
+        OR ",crate::channels::role_view!($who)," OR ",crate::channels::implicit_view!($who),")") };
+}
+pub(crate) use private_candidate;
 
 /// Parent is immutable. Always lock parent before child, so changes to community
 /// roles/membership cannot race an authorization decision or a child commit.
@@ -52,7 +93,7 @@ pub async fn effective(tx:&Transaction<'_>,scope:&Vec<u8>,root:&Vec<u8>,actor:&V
     if scope==root{let kind:String=tx.query_one("SELECT kind FROM scopes WHERE id=$1",&[root]).await.map_err(|_|unavailable())?.get(0);if kind!="community"{bits|=(1<<2)|(1<<7);}return Ok((bits,rank));}
     let channel=tx.query_one("SELECT private,kind FROM scopes WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?;
     let private:bool=channel.get(0);
-    if private&&tx.query_opt("SELECT identity_id FROM channel_audience WHERE scope_id=$1 AND identity_id=$2",&[scope,actor]).await.map_err(|_|unavailable())?.is_none(){return Err(forbidden());}
+    if private&&tx.query_opt("SELECT identity_id FROM channel_audience WHERE scope_id=(SELECT COALESCE(mls_source,id) FROM scopes WHERE id=$1) AND identity_id=$2",&[scope,actor]).await.map_err(|_|unavailable())?.is_none(){return Err(forbidden());}
     if private && channel.get::<_,String>(1)=="community" && !private_bot_allowed(tx,scope,root,actor).await?{return Err(forbidden())}
     if bits&p::ADMIN==0 {
         let rows=tx.query("SELECT subject_kind,allow_bits,deny_bits FROM channel_overwrites o WHERE scope_id=$1 AND (subject_kind=0 OR (subject_kind=2 AND subject_id=$2) OR (subject_kind=1 AND EXISTS(SELECT 1 FROM role_assignments a WHERE a.scope_id=$3 AND a.identity_id=$2 AND a.role_id=o.subject_id))) ORDER BY subject_kind",&[scope,actor,root]).await.map_err(|_|unavailable())?;
@@ -92,7 +133,7 @@ pub async fn message_cooldown(tx:&Transaction<'_>,scope:&Vec<u8>,root:&Vec<u8>,a
     Ok(())
 }
 
-pub async fn create(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>,payload:&BTreeMap<u64,V>,wrapped:Option<&[u8]>)->Result<(),Error>{
+pub async fn create(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>,device:&Vec<u8>,payload:&BTreeMap<u64,V>,wrapped:Option<&[u8]>)->Result<(),Error>{
     let parent=fixed(&payload[&0])?;let expected=counter(&payload[&1])?;
     let row=tx.query_opt("SELECT revision,parent_id,key_epoch FROM scopes WHERE id=$1 FOR SHARE",&[&parent]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;
     if row.get::<_,Option<Vec<u8>>>(1).is_some(){return Err(invalid());}
@@ -107,11 +148,30 @@ pub async fn create(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>,payload:&B
     let group=match payload.get(&7){None|Some(V::Null)=>None,Some(value)=>Some(crate::channel_groups::id(value)?)};
     let position=payload.get(&8).map(counter).transpose()?.unwrap_or(0) as i32;
     if existing.is_none(){if let Some(group)=&group{if tx.query_opt("SELECT id FROM channel_groups WHERE scope_id=$1 AND id=$2 AND NOT deleted",&[&parent,group]).await.map_err(|_|unavailable())?.is_none(){return Err(conflict())}}}
+    // Visibility and key distribution are independent. A public channel with
+    // View exclusions also needs a separate MLS audience.
+    let separate=matches!(payload.get(&4),Some(V::Bytes(b)) if b.len()==36 && (b.starts_with(b"MLS1")||b.starts_with(b"MLS2")||b.starts_with(b"MLSG")));
     let inserted=tx.execute("INSERT INTO scopes(id,parent_id,private,metadata,anonymous_only,calling_enabled,channel_group_id,channel_position) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING",&[scope,&parent,&private,metadata,&anonymous,&calling,&group,&position]).await.map_err(|_|unavailable())?;
     if inserted==1{if let Some(group)=&group{copy_category(tx,scope,&parent,group).await?;}tx.execute("INSERT INTO channel_audience VALUES($1,$2)",&[scope,actor]).await.map_err(|_|unavailable())?;if let Some(value)=payload.get(&9){tx.execute("UPDATE report_cases SET discussion_scope_id=$2 WHERE id=$1",&[&fixed(value)?,scope]).await.map_err(|_|unavailable())?;tx.execute("INSERT INTO channel_audience SELECT $1,identity_id FROM report_readers WHERE case_id=$2 ON CONFLICT DO NOTHING",&[scope,&fixed(value)?]).await.map_err(|_|unavailable())?;}}
     if inserted==1 {
         let restricted:bool=tx.query_one("SELECT EXISTS(SELECT 1 FROM channel_overwrites WHERE scope_id=$1 AND (deny_bits & 1)<>0)", &[scope]).await.map_err(|_|unavailable())?.get(0);
+        if separate!=((private || restricted) && !payload.contains_key(&9)){return Err(conflict())}
         if wrapped.is_some()!=(!private && !restricted){return Err(conflict())}
+        if matches!(&payload[&4],V::Bytes(b) if b.len()==36 && b.starts_with(b"MLSG")){
+            if !private || group.is_none() || !separate{return Err(invalid())}
+            tx.execute("UPDATE scopes SET mls_group=true WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?;
+        }
+        if let V::Bytes(package)=&payload[&4] && let Some(source)=package.strip_prefix(b"MLS2") && package.len()==36 {
+            let group=group.as_ref().ok_or_else(invalid)?;
+            if !private || !separate || tx.query_opt("SELECT 1 FROM scopes s
+                JOIN recipient_packages p ON p.scope_id=s.id AND p.device_id=$5
+                JOIN channel_audience a ON a.scope_id=s.id AND a.identity_id=$4
+                WHERE s.id=$1 AND s.parent_id=$2 AND s.private AND s.category_synced AND s.channel_group_id=$3
+                AND s.mls_group AND s.mls_source IS NULL AND s.kind='community' AND NOT s.deleted FOR SHARE OF s",
+                &[&source,&parent,group,actor,device]).await.map_err(|_|unavailable())?.is_none(){return Err(conflict())}
+            require_device(tx,&source.to_vec(),&parent,actor,device,p::VIEW).await?;
+            tx.execute("UPDATE scopes SET mls_source=$2 WHERE id=$1",&[scope,&source]).await.map_err(|_|unavailable())?;
+        }
         if let Some(bytes)=wrapped {
             let epoch=row.get::<_,i64>(2);
             if bytes.get(..8)!=Some(epoch.to_be_bytes().as_slice()){return Err(conflict())}
@@ -120,7 +180,7 @@ pub async fn create(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>,payload:&B
         }
     }
     if inserted==1 && group.is_some(){require(tx,scope,&parent,actor,p::VIEW).await?;}
-    crate::history::queue_scope(tx,scope).await?;
+    if payload.contains_key(&9){crate::history::queue_scope(tx,scope).await?;}
     Ok(())
 }
 
@@ -130,7 +190,8 @@ pub async fn wake_catalog(tx:&Transaction<'_>,scope:&Vec<u8>,root:&Vec<u8>)->Res
     let row=tx.query_one("SELECT private,kind FROM scopes WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?;
     if row.get::<_,String>(1)!="community"{return Ok(())}
     if row.get::<_,bool>(0){
-        tx.query("SELECT pg_notify('pulchra_device_scope',encode(d.id,'hex')||':'||encode($2::bytea,'hex')) FROM channel_audience a JOIN devices d ON d.identity_id=a.identity_id AND d.active WHERE a.scope_id=$1",&[scope,root]).await.map_err(|_|unavailable())?;
+        tx.query("SELECT pg_notify('pulchra_device_scope',encode(d.id,'hex')||':'||encode($2::bytea,'hex')) FROM scopes s JOIN channel_audience a ON a.scope_id=COALESCE(s.mls_source,s.id)
+            JOIN devices d ON d.identity_id=a.identity_id AND d.active WHERE s.id=$1",&[scope,root]).await.map_err(|_|unavailable())?;
     }else{
         tx.query_one("SELECT pg_notify('pulchra_scope_change',encode($1::bytea,'hex'))",&[root]).await.map_err(|_|unavailable())?;
     }
@@ -150,8 +211,36 @@ pub(crate) async fn check_subject(tx:&Transaction<'_>,root:&Vec<u8>,actor:&Vec<u
 }
 
 async fn copy_category(tx:&Transaction<'_>,scope:&Vec<u8>,root:&Vec<u8>,group:&Vec<u8>)->Result<(),Error>{
-    tx.execute("INSERT INTO channel_overwrites(scope_id,subject_kind,subject_id,allow_bits,deny_bits) SELECT $1,subject_kind,subject_id,allow_bits,deny_bits FROM category_overwrites WHERE scope_id=$2 AND group_id=$3",&[scope,root,group]).await.map_err(|_|unavailable())?;
+    tx.execute("INSERT INTO channel_overwrites(scope_id,subject_kind,subject_id,allow_bits,deny_bits,pending_view)
+        SELECT $1,subject_kind,subject_id,allow_bits,deny_bits,
+            subject_kind=2 AND (allow_bits & 1)=1 AND EXISTS(SELECT 1 FROM scopes WHERE id=$1 AND community_channel_key IS NULL)
+            AND NOT EXISTS(SELECT 1 FROM channel_audience a WHERE a.scope_id=$1 AND a.identity_id=o.subject_id)
+        FROM category_overwrites o WHERE scope_id=$2 AND group_id=$3",&[scope,root,group]).await.map_err(|_|unavailable())?;
     tx.execute("UPDATE scopes SET category_synced=true WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?;
+    // The catalog cache listens on the parent. A newly eligible device is
+    // absent from channel_audience until it has retrieved its MLS Welcome.
+    tx.query(concat!("SELECT pg_notify('pulchra_device_scope',encode(d.id,'hex')||':'||encode(s.parent_id,'hex'))
+        FROM scopes s JOIN memberships m ON m.scope_id=s.parent_id
+        JOIN devices d ON d.identity_id=m.identity_id AND d.active
+        WHERE s.id=$1 AND s.community_channel_key IS NULL AND (EXISTS(SELECT 1 FROM channel_overwrites o
+          WHERE o.scope_id=s.id AND o.pending_view AND o.subject_kind=2 AND o.subject_id=m.identity_id)
+          OR ",role_view!("m.identity_id"),")"),&[scope]).await.map_err(|_|unavailable())?;
+    Ok(())
+}
+
+pub(crate) async fn separate(tx:&Transaction<'_>,scope:&Vec<u8>,root:&Vec<u8>,actor:&Vec<u8>,package:&V)->Result<(),Error>{
+    let V::Bytes(raw)=package else{return Err(invalid())};
+    let V::Array(fields)=pulchra_server::wire::decode(raw,pulchra_server::wire::DecodeLimits::bounded(65536)).map_err(|_|invalid())? else{return Err(invalid())};
+    if !matches!(fields.as_slice(),[V::Text(tag),V::Bytes(_)|V::Array(_),V::Bool(false),_,_,V::Map(nodes)]
+        if tag=="mls-prune" && nodes.get(&0)==Some(&V::Unsigned(1)) && nodes.contains_key(&1)){return Err(invalid())}
+
+    tx.execute("UPDATE scopes AS target SET community_channel_key=NULL,mls_source=NULL,key_epoch=(SELECT key_epoch+1 FROM scopes WHERE id=COALESCE(target.mls_source,$2)) WHERE target.id=$1",&[scope,root]).await.map_err(|_|unavailable())?;
+    tx.execute("DELETE FROM channel_audience WHERE scope_id=$1 AND identity_id<>$2",&[scope,actor]).await.map_err(|_|unavailable())?;
+    tx.execute("INSERT INTO channel_audience VALUES($1,$2) ON CONFLICT DO NOTHING",&[scope,actor]).await.map_err(|_|unavailable())?;
+    tx.execute("INSERT INTO recipient_packages(scope_id,device_id,sequence,key_epoch)
+        SELECT s.id,r.device_id,s.committed_sequence,s.key_epoch FROM scopes s
+        JOIN operation_receipts r ON r.scope_id=s.id AND r.sequence=s.committed_sequence
+        WHERE s.id=$1 AND r.identity_id=$2",&[scope,actor]).await.map_err(|_|unavailable()).and_then(|n|if n==1{Ok(())}else{Err(conflict())})?;
     Ok(())
 }
 
@@ -163,6 +252,13 @@ pub async fn apply(tx:&Transaction<'_>,scope:&Vec<u8>,root:&Vec<u8>,actor:&Vec<u
             require(tx,scope,root,actor,1<<4).await?;
             let group=if payload[&0]==V::Null{None}else{Some(crate::channel_groups::id(&payload[&0])?)};
             if let Some(group)=&group{if tx.query_opt("SELECT id FROM channel_groups WHERE scope_id=$1 AND id=$2 AND NOT deleted",&[root,group]).await.map_err(|_|unavailable())?.is_none(){return Err(conflict())}}
+            let detach=tx.query_opt("SELECT 1 FROM scopes WHERE id=$1 AND mls_source IS NOT NULL
+                AND (channel_group_id IS DISTINCT FROM $2 OR $3)",&[scope,&group,&(payload.get(&2)==Some(&V::Bool(false)))]).await.map_err(|_|unavailable())?.is_some();
+            if detach!=payload.contains_key(&5){return Err(conflict())}
+            if detach{
+                require(tx,scope,root,actor,p::VIEW|(1<<5)).await?;
+                separate(tx,scope,root,actor,&payload[&5]).await?;
+            }
             let position=counter(&payload[&1])? as i32;
             tx.execute("UPDATE scopes SET category_synced=category_synced AND channel_group_id IS NOT DISTINCT FROM $2,channel_group_id=$2,channel_position=$3 WHERE id=$1",&[scope,&group,&position]).await.map_err(|_|unavailable())?;
             if let Some(V::Bool(sync))=payload.get(&2){
@@ -183,6 +279,10 @@ pub async fn apply(tx:&Transaction<'_>,scope:&Vec<u8>,root:&Vec<u8>,actor:&Vec<u
             require(tx,scope,root,actor,1<<4).await?;
             let V::Bytes(metadata)=&payload[&0] else{return Err(invalid())};
             // Old forms cannot represent an enabled policy; never silently clear it.
+            if let Some(days)=payload.get(&5){
+                let window=if days==&V::Null{None}else{Some(counter(days)? as i32)};
+                tx.execute("UPDATE scopes SET history_days=$2 WHERE id=$1",&[scope,&window]).await.map_err(|_|unavailable())?;
+            }
             let seconds=if payload.len()>=4{slowmode(&payload[&3])?}else{
                 let current:i32=tx.query_one("SELECT slowmode_seconds FROM scopes WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?.get(0);
                 if current!=0{return Err(invalid())}0
@@ -206,8 +306,14 @@ pub async fn apply(tx:&Transaction<'_>,scope:&Vec<u8>,root:&Vec<u8>,actor:&Vec<u
             tx.execute("UPDATE scopes SET retention_days=$2,retention_sequence=committed_sequence WHERE id=$1",&[scope,&days]).await.map_err(|_|unavailable())?;
         },
         "channel.anonymous"=>{require(tx,scope,root,actor,1<<5).await?;tx.execute("UPDATE scopes SET anonymous_only=true WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?;},
-        "channel.grant"=>{
-            require(tx,scope,root,actor,1<<5).await?;
+        "channel.grant"|"mls.device"|"mls.bind"=>{
+            // A manual grant changes access. MLS delivery was matched to a
+            // signed eligible device request under the parent and channel locks.
+            if kind=="channel.grant"{
+                require(tx,scope,root,actor,1<<5).await?;
+                if tx.query_opt("SELECT 1 FROM report_cases WHERE discussion_scope_id=$1",&[scope])
+                    .await.map_err(|_|unavailable())?.is_none(){return Err(forbidden())}
+            }
             let identity=fixed(&payload[&0])?;
             crate::reports::discussion_permissions(tx,scope,&identity,Some(&fixed(&payload[&1])?)).await?;
             p::effective(tx,root,&identity).await?;
@@ -218,16 +324,27 @@ pub async fn apply(tx:&Transaction<'_>,scope:&Vec<u8>,root:&Vec<u8>,actor:&Vec<u
             tx.execute("INSERT INTO channel_audience VALUES($1,$2) ON CONFLICT DO NOTHING",&[scope,&identity]).await.map_err(|_|unavailable())?;
             tx.query_one("SELECT pg_notify('pulchra_device_scope',encode($1::bytea,'hex')||':'||encode($2::bytea,'hex'))",&[&fixed(&payload[&1])?,root]).await.map_err(|_|unavailable())?;
             tx.execute("UPDATE channel_overwrites SET pending_view=false WHERE scope_id=$1 AND subject_kind=2 AND subject_id=$2 AND pending_view",&[scope,&identity]).await.map_err(|_|unavailable())?;
-            crate::history::queue_scope(tx,scope).await?;
+            if kind=="channel.grant"{crate::history::queue_scope(tx,scope).await?;}
         },
         "channel.overwrite"=>{
             require(tx,scope,root,actor,1<<21).await?;
             // Channel access gates the operation; community authority caps delegation.
                 let (bits,rank)=p::effective(tx,root,actor).await?;
             let kind=counter(&payload[&0])? as i16;let id=fixed(&payload[&1])?;let allow=counter(&payload[&2])?;let deny=counter(&payload[&3])?;
-            if let Some(expected)=payload.get(&4){if counter(expected)?!=tx.query_one("SELECT revision FROM scopes WHERE id=$1",&[root]).await.map_err(|_|unavailable())?.get::<_,i64>(0){return Err(conflict())}}
+            if let Some(expected)=payload.get(&4).filter(|v|**v!=V::Null){if counter(expected)?!=tx.query_one("SELECT revision FROM scopes WHERE id=$1",&[root]).await.map_err(|_|unavailable())?.get::<_,i64>(0){return Err(conflict())}}
+            // Enforce the transition against locked authority. A pending invitation
+            // has no channel keys and does not require removal from the group.
+            let named_loss=kind==2 && allow&p::VIEW==0 && tx.query_opt(
+                "SELECT 1 FROM scopes s JOIN channel_audience a ON a.scope_id=s.id
+                 WHERE s.id=$1 AND s.kind='community' AND s.mls_source IS NULL AND s.community_channel_key IS NULL AND a.identity_id=$2
+                   AND NOT EXISTS(SELECT 1 FROM report_cases WHERE discussion_scope_id=s.id)
+                   AND ( $3::bigint & 1 <> 0 OR EXISTS(SELECT 1 FROM channel_overwrites o
+                        WHERE o.scope_id=s.id AND o.subject_kind=2 AND o.subject_id=$2 AND o.allow_bits & 1 <> 0))",
+                &[scope,&id,&deny]).await.map_err(|_|unavailable())?.is_some();
+            let mut removed:Vec<Vec<u8>>=Vec::new();
+            if named_loss && (deny&p::VIEW!=0 || tx.query_opt(concat!("SELECT 1 FROM scopes s WHERE s.id=$1 AND (",implicit_view!("$2")," OR ",role_view!("$2"),")"),&[scope,&id]).await.map_err(|_|unavailable())?.is_none()){removed.push(id.clone())}
             let previous=tx.query_opt("SELECT allow_bits,deny_bits FROM channel_overwrites WHERE scope_id=$1 AND subject_kind=$2 AND subject_id=$3",&[scope,&kind,&id]).await.map_err(|_|unavailable())?;
-            let previous_mask=previous.map_or(0,|r|r.get::<_,i64>(0)|r.get::<_,i64>(1));
+            let previous_mask=previous.as_ref().map_or(0,|r|r.get::<_,i64>(0)|r.get::<_,i64>(1));
             check_subject(tx,root,actor,bits,rank,kind,&id,previous_mask|allow|deny).await?;
             tx.execute("UPDATE scopes SET category_synced=false WHERE id=$1 AND category_synced",&[scope]).await.map_err(|_|unavailable())?;
             if allow==0&&deny==0{tx.execute("DELETE FROM channel_overwrites WHERE scope_id=$1 AND subject_kind=$2 AND subject_id=$3",&[scope,&kind,&id]).await.map_err(|_|unavailable())?;}
@@ -236,10 +353,56 @@ pub async fn apply(tx:&Transaction<'_>,scope:&Vec<u8>,root:&Vec<u8>,actor:&Vec<u
                 if count>=256&&tx.query_opt("SELECT subject_id FROM channel_overwrites WHERE scope_id=$1 AND subject_kind=$2 AND subject_id=$3",&[scope,&kind,&id]).await.map_err(|_|unavailable())?.is_none(){return Err(Error(axum::http::StatusCode::TOO_MANY_REQUESTS,"overwrite_limit"));}
                 tx.execute("INSERT INTO channel_overwrites VALUES($1,$2,$3,$4,$5) ON CONFLICT(scope_id,subject_kind,subject_id) DO UPDATE SET allow_bits=$4,deny_bits=$5",&[scope,&kind,&id,&allow,&deny]).await.map_err(|_|unavailable())?;
             }
+            if kind==1 {
+                // The operation is serialized with role assignments by the root
+                // lock. Verify the signed mask against the post-edit grants.
+
+                if allow&p::VIEW==0 && (deny&p::VIEW!=0 || previous.as_ref().is_some_and(|row|row.get::<_,i64>(0)&p::VIEW!=0)){
+                    let readers=tx.query(concat!("SELECT a.identity_id,
+                        EXISTS(SELECT 1 FROM role_assignments ra WHERE ra.scope_id=s.parent_id AND ra.role_id=$2 AND ra.identity_id=a.identity_id)
+                        AND NOT EXISTS(SELECT 1 FROM operation_receipts r WHERE r.scope_id=s.id AND r.sequence=1 AND r.identity_id=a.identity_id)
+                        AND NOT EXISTS(SELECT 1 FROM channel_overwrites o WHERE o.scope_id=s.id AND o.subject_kind=2 AND o.subject_id=a.identity_id AND (o.allow_bits & 1)=1)
+                        AND NOT ",implicit_view!("a.identity_id")," AND NOT ",role_view!("a.identity_id"),"
+                        FROM scopes s JOIN channel_audience a ON a.scope_id=s.id
+                        WHERE s.id=$1 AND s.mls_source IS NULL AND s.community_channel_key IS NULL AND s.kind='community'
+                        AND NOT EXISTS(SELECT 1 FROM report_cases WHERE discussion_scope_id=s.id)
+                        ORDER BY a.identity_id"),&[scope,&id]).await.map_err(|_|unavailable())?;
+                    let mut mask=vec![0u8;readers.len().div_ceil(8)];
+                    for (i,row) in readers.into_iter().enumerate(){
+                        if row.get::<_,bool>(1){mask[i/8]|=1<<(i%8);removed.push(row.get(0));}
+                    }
+                    if !removed.is_empty() && payload.get(&6)!=Some(&V::Bytes(mask)){return Err(conflict())}
+                }
+            }
+            // A direct overwrite ends category inheritance, even when it only
+            // clears an allow. Future category grants must not unlock this channel.
+            let detach=tx.query_opt("SELECT 1 FROM scopes WHERE id=$1 AND (mls_source IS NOT NULL
+                OR (community_channel_key IS NOT NULL AND $2))",&[scope,&(deny&p::VIEW!=0)]).await.map_err(|_|unavailable())?.is_some();
+            if (detach || !removed.is_empty())!=payload.contains_key(&5){return Err(conflict())}
+            if detach{
+                require(tx,scope,root,actor,p::VIEW|(1<<5)).await?;
+                separate(tx,scope,root,actor,&payload[&5]).await?;
+            }
+            if !removed.is_empty(){
+                if removed.contains(actor){return Err(forbidden())}
+                tx.execute("DELETE FROM channel_audience WHERE scope_id=$1 AND identity_id=ANY($2::bytea[])",&[scope,&removed]).await.map_err(|_|unavailable())?;
+                tx.execute("DELETE FROM recipient_packages p USING devices d WHERE p.scope_id=$1 AND p.device_id=d.id AND d.identity_id=ANY($2::bytea[])",&[scope,&removed]).await.map_err(|_|unavailable())?;
+                tx.execute("DELETE FROM community_destinations q USING devices d WHERE q.scope_id=$1 AND q.device_id=d.id AND d.identity_id=ANY($2::bytea[])",&[scope,&removed]).await.map_err(|_|unavailable())?;
+                tx.execute("UPDATE scopes SET key_epoch=key_epoch+1 WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?;
+            }
+            // The pre-edit audience misses existing role holders who just
+            // gained View. Wake their parent catalog so they can request MLS.
+            if kind==1 && allow&p::VIEW!=0 {
+                tx.query(concat!("SELECT pg_notify('pulchra_device_scope',encode(d.id,'hex')||':'||encode(s.parent_id,'hex'))
+                    FROM scopes s JOIN role_assignments r ON r.scope_id=s.parent_id AND r.role_id=$2
+                    JOIN devices d ON d.identity_id=r.identity_id AND d.active
+                    WHERE s.id=$1 AND s.private AND ",role_view!("r.identity_id")),
+                    &[scope,&id]).await.map_err(|_|unavailable())?;
+            }
             if kind==2 {
                 let pending=allow & p::VIEW != 0;
                 let invited=tx.execute("UPDATE channel_overwrites SET pending_view=$3 WHERE scope_id=$1 AND subject_kind=2 AND subject_id=$2
-                    AND EXISTS(SELECT 1 FROM scopes WHERE id=$1 AND private AND kind='community')
+                    AND EXISTS(SELECT 1 FROM scopes WHERE id=$1 AND community_channel_key IS NULL AND kind='community')
                     AND NOT EXISTS(SELECT 1 FROM report_cases WHERE discussion_scope_id=$1)
                     AND NOT EXISTS(SELECT 1 FROM channel_audience WHERE scope_id=$1 AND identity_id=$2)",&[scope,&id,&pending]).await.map_err(|_|unavailable())?;
                 if invited>0 && pending {
@@ -286,15 +449,20 @@ pub async fn list(State(config):State<Arc<Config>>,headers:HeaderMap,Path(root):
     lock(&tx,&root,false).await?;require_device(&tx,&root,&root,&identity,&actor.device.to_vec(),1).await?;
     // Hard audience filter precedes paging: hidden private IDs/metadata never
     // become cursors. Soft-denied rows can produce a short bounded page.
-    let rows=tx.query("SELECT s.id,s.metadata,s.revision,s.key_epoch,s.channel_group_id,s.channel_position,
-        (s.private AND a.identity_id IS NULL AND d.id IS NULL) AS pending
-        FROM scopes s LEFT JOIN channel_audience a ON a.scope_id=s.id AND a.identity_id=$2
+    let rows=tx.query(concat!("SELECT s.id,s.metadata,s.revision,
+        CASE WHEN s.mls_source IS NOT NULL THEN (SELECT r.key_epoch FROM scopes r WHERE r.id=s.mls_source) WHEN s.community_channel_key IS NOT NULL AND NOT s.private THEN (SELECT r.key_epoch FROM scopes r WHERE r.id=s.parent_id)
+        ELSE s.key_epoch END,s.channel_group_id,s.channel_position,
+        (s.community_channel_key IS NULL AND a.identity_id IS NULL AND d.id IS NULL) AS pending,
+        (s.community_channel_key IS NULL AND d.id IS NULL AND NOT EXISTS(SELECT 1 FROM recipient_packages p WHERE p.scope_id=COALESCE(s.mls_source,s.id) AND p.device_id=$5)),
+        (SELECT sha256(q.record) FROM community_destinations q JOIN memberships m ON m.scope_id=s.parent_id AND m.identity_id=$2
+          WHERE q.scope_id=COALESCE(s.mls_source,s.id) AND q.device_id=$5 AND q.epoch=m.admitted_sequence),s.mls_source
+        FROM scopes s LEFT JOIN channel_audience a ON a.scope_id=COALESCE(s.mls_source,s.id) AND a.identity_id=$2
         LEFT JOIN report_cases d ON d.discussion_scope_id=s.id
-        WHERE s.parent_id=$1 AND NOT s.deleted AND s.kind='community'
-        AND (NOT s.private OR a.identity_id IS NOT NULL
+        WHERE s.parent_id=$1 AND NOT s.deleted AND NOT s.mls_group AND s.kind='community'
+        AND (s.community_channel_key IS NOT NULL OR a.identity_id IS NOT NULL
              OR EXISTS(SELECT 1 FROM report_readers r WHERE r.case_id=d.id AND r.identity_id=$2)
-             OR (d.id IS NULL AND EXISTS(SELECT 1 FROM channel_overwrites o WHERE o.scope_id=s.id AND o.subject_kind=2 AND o.subject_id=$2 AND o.pending_view AND (o.allow_bits & 1)=1)))
-        ORDER BY s.id OFFSET $3 LIMIT $4",&[&root,&identity,&i64::from(page.after),&i64::from(page.limit)]).await.map_err(|_|unavailable())?;
+             OR (d.id IS NULL AND ",private_candidate!("$2"),"))
+        ORDER BY s.id OFFSET $3 LIMIT $4"),&[&root,&identity,&i64::from(page.after),&i64::from(page.limit),&actor.device.to_vec()]).await.map_err(|_|unavailable())?;
     let scanned=rows.len();
     // Pipeline the bounded page on one transaction. Keep per-channel authorization
     // and the original scan order, including gaps left by denied channels.
@@ -305,10 +473,13 @@ pub async fn list(State(config):State<Arc<Config>>,headers:HeaderMap,Path(root):
             lock(tx,&scope,false).await?;
             if row.get::<_,bool>(6){
                 let bytes:[u8;32]=scope.try_into().map_err(|_|unavailable())?;
-                return Ok(Some(json!({"scope":human_id("scope_",&bytes),"pendingGrant":true})));
+                return Ok(Some(json!({"scope":human_id("scope_",&bytes),"pendingGrant":true,"sourceGroup":row.get::<_,Option<Vec<u8>>>(9).and_then(|_|row.get::<_,Option<Vec<u8>>>(4)).map(|g|crate::channel_groups::text(&g)),"source":row.get::<_,Option<Vec<u8>>>(9).map(|v|human_id("scope_",v.as_slice().try_into().unwrap())),"queuedRequest":row.get::<_,Option<Vec<u8>>>(8).map(|hash|STANDARD.encode(hash))})));
             }
             let permissions=match require_inner(tx,&scope,root,identity,Some(&actor.device.to_vec()),p::VIEW).await {Err(Error(status,_)) if status==axum::http::StatusCode::FORBIDDEN=>return Ok(None),Err(error)=>return Err(error),Ok(Some(bits))=>bits,Ok(None)=>effective(tx,&scope,root,identity).await?.0};
             let bytes:[u8;32]=scope.as_slice().try_into().map_err(|_|unavailable())?;
+            if row.get::<_,bool>(7){
+                return Ok(Some(json!({"scope":human_id("scope_",&bytes),"pendingGrant":true,"sourceGroup":row.get::<_,Option<Vec<u8>>>(9).and_then(|_|row.get::<_,Option<Vec<u8>>>(4)).map(|g|crate::channel_groups::text(&g)),"source":row.get::<_,Option<Vec<u8>>>(9).map(|v|human_id("scope_",v.as_slice().try_into().unwrap())),"queuedRequest":row.get::<_,Option<Vec<u8>>>(8).map(|hash|STANDARD.encode(hash))})));
+            }
             let mut item=json!({"scope":human_id("scope_",&bytes),"permissions":permissions,"metadata":STANDARD.encode(row.get::<_,Vec<u8>>(1)),"revision":row.get::<_,i64>(2).to_string(),"keyEpoch":row.get::<_,i64>(3).to_string(),"groupId":row.get::<_,Option<Vec<u8>>>(4).map(|id|format!("cg_{}",id.iter().map(|b|format!("{b:02x}")).collect::<String>())),"position":row.get::<_,i32>(5)});
             if page.unread {
                 // Same audience and device checks as the standalone read-state request.
@@ -382,21 +553,4 @@ pub async fn retention(State(config):State<Arc<Config>>,headers:HeaderMap,Path(s
  let row=tx.query_one("SELECT revision,retention_days,retention_sequence FROM scopes WHERE id=$1",&[&id]).await.map_err(|_|unavailable())?;
  let result=json!({"scopeId":scope,"scopeRevision":row.get::<_,i64>(0).to_string(),"days":row.get::<_,Option<i32>>(1),"sequence":row.get::<_,Option<i64>>(2).map(|n|n.to_string()),"canManage":bits&(p::ADMIN|(1<<37))==(p::ADMIN|(1<<37))});
  tx.commit().await.map_err(|_|unavailable())?;Ok(Json(result))
-}
-
-
-// Only the bot that created a public channel may be addressed by its automatic key request.
-pub(crate) async fn bot_creator(tx:&Transaction<'_>,scope:&Vec<u8>,root:&Vec<u8>)->Result<Option<(Vec<u8>,Value)>,Error>{
- if scope==root{return Ok(None)}
- let Some(row)=tx.query_opt("SELECT e.record,e.ed_signature,e.ml_signature FROM events e JOIN scopes s ON s.id=e.scope_id WHERE e.scope_id=$1 AND e.sequence=1 AND NOT s.private AND NOT s.deleted AND s.kind='community'",&[scope]).await.map_err(|_|unavailable())? else{return Ok(None)};
- let record:Vec<u8>=row.get(0);
- let V::Array(v)=pulchra_server::wire::decode(&record,pulchra_server::wire::DecodeLimits::bounded(65536)).map_err(|_|unavailable())? else{return Err(unavailable())};
- if v.len()!=11||v[7]!=V::Text("channel.create".into()){return Ok(None)}
- let identity=fixed(&v[5])?;let device=fixed(&v[6])?;
- let active=tx.query_opt("SELECT 1 FROM bot_installations WHERE scope_id=$1 AND identity_id=$2 AND device_id=$3 AND active",&[root,&identity,&device]).await.map_err(|_|unavailable())?.is_some();
- if !active{return Ok(None)}
- match require_device(tx,scope,root,&identity,&device,p::VIEW).await{
-  Ok(())=>Ok(Some((device,crate::history::envelope(tx,&row).await?))),
-  Err(Error(status,_)) if status==axum::http::StatusCode::FORBIDDEN=>Ok(None),Err(e)=>Err(e)
- }
 }

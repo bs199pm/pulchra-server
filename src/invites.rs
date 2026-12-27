@@ -233,7 +233,7 @@ pub async fn apply(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>,device:&Vec
                 if tx.execute("INSERT INTO memberships(scope_id,identity_id,role) SELECT id,$2,CASE WHEN owner_identity=$2 THEN 'owner' ELSE 'member' END FROM scopes WHERE id=$1 ON CONFLICT DO NOTHING",&[scope,&identity]).await.map_err(|_|unavailable())?!=1{return Err(conflict());}
                 tx.execute("UPDATE memberships SET admitted_sequence=(SELECT committed_sequence FROM scopes WHERE id=$1) WHERE scope_id=$1 AND identity_id=$2",&[scope,&identity]).await.map_err(|_|unavailable())?;
                 if grant.is_some(){tx.execute("INSERT INTO bot_identities(scope_id,identity_id) VALUES($1,$2) ON CONFLICT DO NOTHING",&[scope,&identity]).await.map_err(|_|unavailable())?;}
-                crate::history::queue_identity(tx,&identity).await?;
+                crate::history::subscribe_community(tx,scope,&identity).await?;
                 tx.execute("UPDATE invitations SET uses=uses+1 WHERE scope_id=$1 AND verifier=$2",&[scope,&verifier]).await.map_err(|_|unavailable())?;
                 let request_digest=digest(&[&request.get::<_,Vec<u8>>(2),&request.get::<_,Vec<u8>>(3),&request.get::<_,Vec<u8>>(4)]).to_vec();
                 tx.execute("INSERT INTO operation_receipts SELECT $1,$2,$3,$4,id,committed_sequence,revision+1,key_epoch FROM scopes WHERE id=$5",&[&identity,&device,&operation,&request_digest,scope]).await.map_err(|_|unavailable())?;
@@ -279,7 +279,7 @@ pub async fn redeem(tx:&Transaction<'_>,input:&mut ValidatedAppend,token:&str,p:
         return Ok(None);
     }
     tx.execute("INSERT INTO memberships(scope_id,identity_id,role) SELECT id,$2,CASE WHEN owner_identity=$2 THEN 'owner' ELSE 'member' END FROM scopes WHERE id=$1",&[scope,&input.identity]).await.map_err(|_|unavailable())?;
-    crate::history::queue_identity(tx,&input.identity).await?;
+    crate::history::subscribe_community(tx,scope,&input.identity).await?;
     let mut receipt=storage::append(tx,input).await.map_err(|_|conflict())?;
     tx.execute("UPDATE memberships SET admitted_sequence=$3 WHERE scope_id=$1 AND identity_id=$2",&[scope,&input.identity,&receipt.sequence]).await.map_err(|_|unavailable())?;
     receipt.revision=tx.query_one("UPDATE scopes SET revision=revision+1 WHERE id=$1 RETURNING revision",&[scope]).await.map_err(|_|unavailable())?.get(0);

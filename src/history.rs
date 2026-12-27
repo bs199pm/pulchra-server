@@ -42,11 +42,19 @@ pub async fn apply(tx:&Transaction<'_>,scope:&Vec<u8>,root:&Vec<u8>,kind:&str,p:
     }
     Ok(())
 }
+// MLS channels inherit the root cursor. A new membership only needs one
+// subscription per active device, even when the identity has other scopes.
+pub(crate) async fn subscribe_community(tx:&Transaction<'_>,scope:&[u8],identity:&[u8])->Result<(),Error>{
+    tx.execute("INSERT INTO history_requests(scope_id,device_id)
+        SELECT $1,id FROM devices WHERE identity_id=$2 AND active ON CONFLICT DO NOTHING",
+        &[&scope,&identity]).await.map_err(|_|unavailable())?;
+    Ok(())
+}
 pub async fn queue_identity(tx:&Transaction<'_>,identity:&Vec<u8>)->Result<(),Error>{
-    tx.execute("INSERT INTO history_requests(scope_id,device_id) SELECT s.id,d.id FROM scopes s JOIN memberships m ON m.scope_id=COALESCE(s.parent_id,s.id) JOIN devices d ON d.identity_id=m.identity_id AND d.active WHERE d.identity_id=$1 AND (s.parent_id IS NULL OR NOT s.private OR EXISTS(SELECT 1 FROM channel_audience a WHERE a.scope_id=s.id AND a.identity_id=$1)) ON CONFLICT DO NOTHING",&[identity]).await.map_err(|_|unavailable())?;tx.execute("INSERT INTO history_requests(scope_id,device_id) SELECT c.id,d.id FROM report_cases c JOIN devices d ON d.identity_id=c.subject AND d.active WHERE c.subject=$1 AND c.state<>0 ON CONFLICT DO NOTHING",&[identity]).await.map_err(|_|unavailable())?;Ok(())
+    tx.execute("INSERT INTO history_requests(scope_id,device_id) SELECT s.id,d.id FROM scopes s JOIN memberships m ON m.scope_id=COALESCE(s.parent_id,s.id) JOIN devices d ON d.identity_id=m.identity_id AND d.active WHERE d.identity_id=$1 AND (s.kind<>'community' OR s.parent_id IS NULL OR EXISTS(SELECT 1 FROM report_cases WHERE discussion_scope_id=s.id)) AND (s.parent_id IS NULL OR NOT s.private OR EXISTS(SELECT 1 FROM channel_audience a WHERE a.scope_id=s.id AND a.identity_id=$1)) ON CONFLICT DO NOTHING",&[identity]).await.map_err(|_|unavailable())?;tx.execute("INSERT INTO history_requests(scope_id,device_id) SELECT c.id,d.id FROM report_cases c JOIN devices d ON d.identity_id=c.subject AND d.active WHERE c.subject=$1 AND c.state<>0 ON CONFLICT DO NOTHING",&[identity]).await.map_err(|_|unavailable())?;Ok(())
 }
 pub async fn queue_scope(tx:&Transaction<'_>,scope:&Vec<u8>)->Result<(),Error>{
-    tx.execute("INSERT INTO history_requests(scope_id,device_id) SELECT s.id,d.id FROM scopes s JOIN memberships m ON m.scope_id=COALESCE(s.parent_id,s.id) JOIN devices d ON d.identity_id=m.identity_id AND d.active WHERE s.id=$1 AND (NOT s.private OR EXISTS(SELECT 1 FROM channel_audience a WHERE a.scope_id=s.id AND a.identity_id=d.identity_id)) ON CONFLICT DO NOTHING",&[scope]).await.map_err(|_|unavailable())?;Ok(())
+    tx.execute("INSERT INTO history_requests(scope_id,device_id) SELECT s.id,d.id FROM scopes s JOIN memberships m ON m.scope_id=COALESCE(s.parent_id,s.id) JOIN devices d ON d.identity_id=m.identity_id AND d.active WHERE s.id=$1 AND (s.kind<>'community' OR s.parent_id IS NULL OR EXISTS(SELECT 1 FROM report_cases WHERE discussion_scope_id=s.id)) AND (NOT s.private OR EXISTS(SELECT 1 FROM channel_audience a WHERE a.scope_id=s.id AND a.identity_id=d.identity_id)) ON CONFLICT DO NOTHING",&[scope]).await.map_err(|_|unavailable())?;Ok(())
 }
 pub(crate) async fn public_credentials(tx:&Transaction<'_>,record:&[u8])->Result<Value,Error>{
  let (_,_,device)=source_parts(record)?;
@@ -72,18 +80,17 @@ pub async fn fetch(State(config):State<Arc<Config>>,headers:HeaderMap,Path((scop
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Page{after:String,limit:u32,#[serde(default)] standby:bool}
+pub(crate) struct Page{after:String,limit:u32}
 pub async fn work(State(config):State<Arc<Config>>,headers:HeaderMap,Path(scope):Path<String>,query:Result<Query<Page>,QueryRejection>)->Result<Json<Value>,Error>{
     let Query(page)=query.map_err(|_|invalid())?;if !(1..=100).contains(&page.limit){return Err(invalid());}
     let after=if page.after.is_empty(){vec![0;32]}else{parse_id("pdev_",&page.after).map_err(|_|invalid())?.to_vec()};
     let scope=parse_id("scope_",&scope).map_err(|_|invalid())?.to_vec();let mut connection=storage::connect_ready(&config).await.map_err(|_|unavailable())?;let tx=connection.client.transaction().await.map_err(|_|unavailable())?;
     let actor=auth::authenticate(&tx,&config,&headers).await?;let root=channels::lock(&tx,&scope,false).await?;channels::require_device(&tx,&scope,&root,&actor.identity.to_vec(),&actor.device.to_vec(),1).await?;
-    let rows=tx.query("SELECT h.device_id,d.identity_id,h.through_sequence,s.committed_sequence,d.certificate,a.root_ed,a.root_ml,s.key_epoch,has_channel_package(s.id,h.device_id,s.key_epoch),dest.record,dest.ed,dest.ml FROM history_requests h LEFT JOIN community_destinations dest ON dest.scope_id=h.scope_id AND dest.device_id=h.device_id JOIN devices d ON d.id=h.device_id AND d.active JOIN accounts a ON a.id=d.identity_id AND a.active JOIN scopes s ON s.id=h.scope_id WHERE h.scope_id=$1 AND h.device_id>$2 AND CASE WHEN $4 THEN dest.record IS NOT NULL ELSE (h.through_sequence<s.committed_sequence OR NOT has_channel_package(s.id,h.device_id,s.key_epoch)) END ORDER BY h.device_id LIMIT $3",&[&scope,&after,&i64::from(page.limit),&page.standby]).await.map_err(|_|unavailable())?;
+    let rows=tx.query(concat!("SELECT h.device_id,d.identity_id,h.through_sequence,s.committed_sequence,d.certificate,a.root_ed,a.root_ml,s.key_epoch,(CASE WHEN s.community_channel_key IS NOT NULL AND NOT s.private THEN ",storage::shared_admission!("h.device_id")," ELSE ",storage::epoch_package!("h.device_id","s.key_epoch")," END) FROM history_requests h JOIN devices d ON d.id=h.device_id AND d.active JOIN accounts a ON a.id=d.identity_id AND a.active JOIN scopes s ON s.id=h.scope_id WHERE h.scope_id=$1 AND h.device_id>$2 AND (h.through_sequence<s.committed_sequence OR NOT (CASE WHEN s.community_channel_key IS NOT NULL AND NOT s.private THEN ",storage::shared_admission!("h.device_id")," ELSE ",storage::epoch_package!("h.device_id","s.key_epoch")," END)) ORDER BY h.device_id LIMIT $3"),&[&scope,&after,&i64::from(page.limit)]).await.map_err(|_|unavailable())?;
     let count=rows.len();let mut next=page.after;let mut work=Vec::new();
     for row in rows{let device:Vec<u8>=row.get(0);let identity:Vec<u8>=row.get(1);next=human_id("pdev_",&device.as_slice().try_into().map_err(|_|unavailable())?);
         match channels::require_device(&tx,&scope,&root,&identity,&device,1).await{Err(Error(status,_)) if status==StatusCode::FORBIDDEN=>continue,Err(error)=>return Err(error),Ok(())=>{}}
-        let destination=row.get::<_,Option<Vec<u8>>>(9).map(|record| json!({"record":STANDARD.encode(record),"ed25519":STANDARD.encode(row.get::<_,Vec<u8>>(10)),"mlDsa65":STANDARD.encode(row.get::<_,Vec<u8>>(11))}));
-        work.push(json!({"destination":destination,"deviceId":next,"identityId":human_id("pid_",&identity.as_slice().try_into().map_err(|_|unavailable())?),"through":row.get::<_,i64>(2).to_string(),"head":row.get::<_,i64>(3).to_string(),"certificate":STANDARD.encode(row.get::<_,Vec<u8>>(4)),"rootEd":STANDARD.encode(row.get::<_,Vec<u8>>(5)),"rootMl":STANDARD.encode(row.get::<_,Vec<u8>>(6)),"keyEpoch":row.get::<_,i64>(7).to_string(),"keyAvailable":row.get::<_,bool>(8)}));}
+        work.push(json!({"deviceId":next,"identityId":human_id("pid_",&identity.as_slice().try_into().map_err(|_|unavailable())?),"through":row.get::<_,i64>(2).to_string(),"head":row.get::<_,i64>(3).to_string(),"certificate":STANDARD.encode(row.get::<_,Vec<u8>>(4)),"rootEd":STANDARD.encode(row.get::<_,Vec<u8>>(5)),"rootMl":STANDARD.encode(row.get::<_,Vec<u8>>(6)),"keyEpoch":row.get::<_,i64>(7).to_string(),"keyAvailable":row.get::<_,bool>(8)}));}
     tx.commit().await.map_err(|_|unavailable())?;Ok(Json(json!({"work":work,"next":next,"hasMore":count==page.limit as usize})))
 }
 #[derive(Deserialize)]

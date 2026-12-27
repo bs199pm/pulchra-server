@@ -94,17 +94,10 @@ pub async fn list_catalogs(State(config):State<Arc<Config>>,headers:HeaderMap,Pa
  let root=channels::lock(&tx,&source,false).await?;channels::require_device(&tx,&source,&root,&actor.identity.to_vec(),&actor.device.to_vec(),1).await?;
  let (permissions,_)=channels::effective(&tx,&source,&root,&actor.identity.to_vec()).await?;
  let rows=tx.query("SELECT c.bot_id,c.device_id,c.installation_id FROM bot_catalogs c JOIN bot_installations i ON i.scope_id=c.scope_id AND i.identity_id=c.bot_id AND i.installation_id=c.installation_id JOIN memberships m ON m.scope_id=c.scope_id AND m.identity_id=c.bot_id WHERE c.scope_id=$1 AND c.bot_id>$2 AND i.active ORDER BY c.bot_id LIMIT 9",&[&root,&after]).await.map_err(|_|unavailable())?;
- let mut awaiting_keys=Vec::new();
  let more=rows.len()>8;let mut items=Vec::new();let mut next=None;
  for row in rows.iter().take(8){let bot:Vec<u8>=row.get(0);let device:Vec<u8>=row.get(1);let id=pulchra_server::security::human_id("pid_",&bot.as_slice().try_into().map_err(|_|unavailable())?);next=Some(id.clone());
   match command_gate(&tx,&source,&root,&bot,&device,3).await{Ok(installation) if installation==row.get::<_,Vec<u8>>(2)=>items.push(id),Ok(_)=>{},Err(Error(status,_)) if status==StatusCode::FORBIDDEN=>{
-    if permissions&(1<<5)!=0 && tx.query_one("SELECT EXISTS(SELECT 1 FROM scopes s JOIN channel_overwrites o ON o.scope_id=s.id
-      WHERE s.id=$1 AND s.private AND s.kind='community' AND o.subject_kind=2 AND o.subject_id=$2 AND o.pending_view AND (o.allow_bits & 1)=1
-      AND NOT EXISTS(SELECT 1 FROM report_cases WHERE discussion_scope_id=s.id)
-      AND NOT EXISTS(SELECT 1 FROM channel_audience WHERE scope_id=s.id AND identity_id=$2))",&[&source,&bot]).await.map_err(|_|unavailable())?.get::<_,bool>(0) {
-       match crate::bots::content_gate(&tx,&root,&bot,Some(&device),1).await{Ok(())=>awaiting_keys.push(id),Err(Error(code,_)) if code==StatusCode::FORBIDDEN=>{},Err(error)=>return Err(error)}
-    }
   },Err(e)=>return Err(e)}
  }
- tx.commit().await.map_err(|_|unavailable())?;Ok(Json(json!({"scopeId":scope,"rootScopeId":pulchra_server::security::human_id("scope_",&root.as_slice().try_into().map_err(|_|unavailable())?),"permissions":permissions.to_string(),"items":items,"awaitingKeys":awaiting_keys,"next":if more{next}else{None}})))
+ tx.commit().await.map_err(|_|unavailable())?;Ok(Json(json!({"scopeId":scope,"rootScopeId":pulchra_server::security::human_id("scope_",&root.as_slice().try_into().map_err(|_|unavailable())?),"permissions":permissions.to_string(),"items":items,"next":if more{next}else{None}})))
 }

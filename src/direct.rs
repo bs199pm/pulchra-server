@@ -81,7 +81,7 @@ pub async fn admit(tx:&Transaction<'_>,scope:&Vec<u8>,recipient:&Vec<u8>,sequenc
 }
 
 pub async fn history_start(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>)->Result<i64,Error>{
-    Ok(tx.query_opt("SELECT history_start FROM memberships WHERE scope_id=$1 AND identity_id=$2",&[scope,actor]).await.map_err(|_|unavailable())?.map_or(0,|r|r.get(0)))
+    Ok(tx.query_one("SELECT COALESCE(channel_history_start($1,$2),(SELECT history_start FROM memberships WHERE scope_id=$1 AND identity_id=$2),0)",&[scope,actor]).await.map_err(|_|unavailable())?.get(0))
 }
 pub async fn visible_object(tx:&Transaction<'_>,scope:&Vec<u8>,object:&Vec<u8>,start:i64)->Result<bool,Error>{
     Ok(start==0 || tx.query_opt("SELECT 1 FROM object_versions WHERE scope_id=$1 AND object_id=$2 AND sequence<$3 LIMIT 1",&[scope,object,&start]).await.map_err(|_|unavailable())?.is_none())

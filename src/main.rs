@@ -33,6 +33,7 @@ mod report_restrictions;
 mod case_removals;
 mod community_emojis;
 mod community_audit;
+mod community_tree;
 mod insights;
 mod channel_groups;
 mod community_members;
@@ -188,6 +189,7 @@ async fn run() -> Result<(), &'static str> {
         .route("/v1/devices/revoke",post(devices::revoke))
         .route("/v1/devices",get(devices::list))
         .route("/v1/operations",post(conversations::operation))
+        .route("/v1/community-operations",post(conversations::mls_operation).layer(DefaultBodyLimit::max(33*1024*1024)))
         .route("/v1/blobs/{id}",get(blobs::status))
         .route("/v1/blobs/{id}/chunks/{index}",axum::routing::put(blobs::chunk).get(blobs::download))
         .route("/v1/scopes/{scope}/key-package",get(conversations::key_package))
@@ -229,6 +231,7 @@ async fn run() -> Result<(), &'static str> {
         .route("/v1/conversation-requests",get(conversation_requests::list).post(conversation_requests::request))
         .route("/v1/conversation-requests/{request}",post(conversation_requests::ready))
         .route("/v1/community-destinations",post(prekeys::community_destination))
+        .route("/v1/community-presentation",post(prekeys::community_presentation))
         .route("/v1/prekeys",post(prekeys::publish).get(prekeys::discover))
         .route("/v1/prekeys/{id}",get(prekeys::fetch))
         .route("/v1/prekeys/{id}/command-window",post(prekeys::window::publish).get(prekeys::window::fetch))
@@ -300,7 +303,7 @@ async fn capabilities(State(config): State<Arc<Config>>) -> impl axum::response:
     let mut result=json!({
         "version": 1, "networkId": config.network_id, "origin": config.public_origin,
         "callControl": {"version":1,"maxDevices":16,"maxRetainedCallsPerScope":8,"leaseSeconds":30,"maxLiveReceipts":64,"keyDistributionAvailable":true,"mediaTransportAvailable":config.media.is_some()},
-        "operations": ["account.register","auth.challenge-time","session.create","session.inspect","call.control","call.read","call.keys.publish","call.key.read","conversation.create","member.admit","key-package.read","prekey.publish","prekey.read","prekeys.list","message.append","events.read","events.watch","signals.watch","inbox.watch","role.put","role.reorder","role.delete","role.assign","role.unassign","role.protected","channel.create","channel.grant","channel.overwrite","channels.list","channels.list-permissions","read-state.head","invite.policy","invite.create","invite.revoke","invite.remove","invite.redeem","invite.decide","join-requests.list","member.remove","member.unban","channel.remove","devices.list","device.revoke","key.grant","key.provision","key-grants.read","history-work.list","history-work.advance","owner.transfer","bot.admit"], "maxRequestBytes": 1024 * 1024, "maxPageSize": 100
+        "operations": ["account.register","auth.challenge-time","session.create","session.inspect","call.control","call.read","call.keys.publish","call.key.read","conversation.create","key-package.read","prekey.publish","prekey.read","prekeys.list","message.append","events.read","events.watch","signals.watch","inbox.watch","role.put","role.reorder","role.delete","role.assign","role.unassign","role.protected","channel.create","channel.grant","channel.overwrite","channels.list","channels.list-permissions","read-state.head","invite.policy","invite.create","invite.revoke","invite.remove","invite.redeem","invite.decide","join-requests.list","member.remove","member.unban","devices.list","device.revoke","key.grant","key.provision","key-grants.read","history-work.list","history-work.advance","owner.transfer"], "maxRequestBytes": 1024 * 1024, "maxPageSize": 100
     });
     if config.gifs.is_some() {
         result["operations"].as_array_mut().unwrap().extend(["gif.search","gif.trending","gif.categories"].map(Value::from));

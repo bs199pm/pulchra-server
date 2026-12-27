@@ -21,6 +21,19 @@ enum Hint {
     Scope(Vec<u8>),
     Signal {scope:Vec<u8>,kind:String,author:Vec<u8>,device:Vec<u8>},
 }
+// Resolve the subscription once for the changed scope. The outgoing stream
+// authorizes every hint against the original channel before delivery.
+macro_rules! listeners_for_scope {
+    ($scope:literal) => { concat!("SELECT h.device_id, ", $scope, " FROM history_requests h
+        WHERE h.scope_id=COALESCE((SELECT s.parent_id FROM scopes s
+            WHERE s.id=", $scope, " AND s.community_channel_key IS NOT NULL AND NOT s.private), ", $scope, ")
+        AND h.device_id=ANY($2)
+        UNION ALL
+        SELECT online.device_id,s.id FROM scopes s CROSS JOIN unnest($2::bytea[]) AS online(device_id)
+        WHERE s.id=", $scope, " AND NOT s.deleted AND NOT s.mls_group
+          AND ", storage::private_admission!("online.device_id")) };
+}
+
 type Listeners = HashMap<Vec<u8>,broadcast::Sender<Hint>>;
 #[derive(serde::Deserialize)]
 pub struct Options {detailed:Option<bool>,signals:Option<bool>,viewing:Option<bool>,inbox:Option<bool>,stories:Option<bool>,channel_keys:Option<bool>,bot_calls:Option<bool>,command_windows:Option<bool>,conversations:Option<bool>,presence:Option<String>}
@@ -51,7 +64,7 @@ impl Changes {
     pub async fn signal(&self,client:&tokio_postgres::Client,scope:&Vec<u8>,kind:&str,author:Vec<u8>,device:Vec<u8>){
         let online:Vec<_>=self.0.lock().unwrap().iter().flat_map(|listeners|listeners.keys().cloned()).collect();
         if online.is_empty(){return;}
-        let Ok(rows)=client.query("SELECT device_id FROM history_requests WHERE scope_id=$1 AND device_id=ANY($2)",&[scope,&online]).await else{self.close();return};
+        let Ok(rows)=client.query(listeners_for_scope!("$1::bytea"),&[scope,&online]).await else{self.close();return};
         let guard=self.0.lock().unwrap();
         let Some(listeners)=guard.as_ref() else{return};
         let hint=Hint::Signal{scope:scope.clone(),kind:kind.into(),author,device};
@@ -204,7 +217,7 @@ async fn listen(config:&Config, changes:&Changes)->Result<(),()> {
             }
             continue;
         }
-        let rows=client.query("SELECT device_id, scope_id FROM history_requests WHERE scope_id=decode($1,'hex') AND device_id=ANY($2)",&[&id,&online]).await.map_err(|_|())?;
+        let rows=client.query(listeners_for_scope!("decode($1,'hex')"),&[&id,&online]).await.map_err(|_|())?;
         let listeners=changes.0.lock().unwrap();
         for row in rows {
             if let Some(tx)=listeners.as_ref().unwrap().get(&row.get::<_,Vec<u8>>(0)){let _=tx.send(Hint::Scope(row.get(1)));}

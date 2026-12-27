@@ -52,8 +52,23 @@ pub async fn revoke(State(config):State<Arc<Config>>,headers:HeaderMap,request:R
     tx.query_opt("SELECT id FROM devices WHERE id=$1 AND identity_id=$2 AND active FOR UPDATE",&[&target,&identity]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;
     // Roots first, then their children; signed identity revocation is the
     // authority for derived epoch invalidation without publishing private IDs.
-    let scopes=tx.query("SELECT s.id FROM scopes s JOIN memberships m ON m.scope_id=COALESCE(s.parent_id,s.id) WHERE m.identity_id=$1 AND (s.parent_id IS NULL OR NOT s.private OR EXISTS(SELECT 1 FROM channel_audience a WHERE a.scope_id=s.id AND a.identity_id=$1)) ORDER BY s.parent_id NULLS FIRST,s.id FOR UPDATE OF s",&[&identity]).await.map_err(|_|unavailable())?;
-    for scope in scopes{let id:Vec<u8>=scope.get(0);tx.execute("UPDATE scopes SET revision=revision+1,key_epoch=key_epoch+1 WHERE id=$1",&[&id]).await.map_err(|_|unavailable())?;}
+    let scopes=tx.query("SELECT s.id,s.kind='community' AND s.parent_id IS NULL
+        FROM scopes s JOIN memberships m ON m.scope_id=COALESCE(s.parent_id,s.id)
+        WHERE m.identity_id=$1 AND (s.parent_id IS NULL OR s.community_channel_key IS NULL OR s.private)
+        AND NOT (s.kind='community' AND s.parent_id IS NOT NULL AND s.community_channel_key IS NULL
+            AND NOT EXISTS(SELECT 1 FROM report_cases WHERE discussion_scope_id=s.id))
+        AND (s.parent_id IS NULL OR NOT s.private OR EXISTS(SELECT 1 FROM channel_audience a WHERE a.scope_id=s.id AND a.identity_id=$1))
+        ORDER BY s.parent_id NULLS FIRST,s.id FOR UPDATE OF s",&[&identity]).await.map_err(|_|unavailable())?;
+    for scope in scopes{
+        let id:Vec<u8>=scope.get(0);
+        if scope.get::<_,bool>(1){
+            // The device event below queues one signed MLS removal. The
+            // remaining group advances the epoch when it commits that removal.
+            tx.query_one("SELECT pg_notify('pulchra_scope_change',encode($1::bytea,'hex'))",&[&id]).await.map_err(|_|unavailable())?;
+        }else{
+            tx.execute("UPDATE scopes SET revision=revision+1,key_epoch=key_epoch+1 WHERE id=$1",&[&id]).await.map_err(|_|unavailable())?;
+        }
+    }
     tx.execute("UPDATE devices SET active=false WHERE id=$1",&[&target]).await.map_err(|_|unavailable())?;
     tx.execute("DELETE FROM remote_sessions WHERE device_id=$1",&[&target]).await.map_err(|_|unavailable())?;
     tx.execute("SELECT pg_notify('pulchra_session_ended',encode($1::bytea,'hex'))",&[&target]).await.map_err(|_|unavailable())?;
@@ -68,6 +83,21 @@ pub async fn revoke(State(config):State<Arc<Config>>,headers:HeaderMap,request:R
     }
     tx.commit().await.map_err(|_|unavailable())?;
     Ok((StatusCode::CREATED,Json(result(next))))
+}
+
+// A recipient row belongs to a leaf only during its current membership.
+// Once the ordered MLS removal is committed the row is consumed atomically.
+pub(crate) async fn pending_removal(tx:&tokio_postgres::Transaction<'_>,root:&[u8])->Result<Option<(Vec<u8>,Vec<u8>)>,Error>{
+    let row=tx.query_opt("SELECT e.device_id,e.record,e.possession_ed,e.possession_ml,a.root_ed,a.root_ml
+        FROM device_events e JOIN devices d ON d.id=e.device_id AND NOT d.active AND d.identity_id=e.identity_id
+        JOIN memberships m ON m.scope_id=$1 AND m.identity_id=e.identity_id
+        JOIN accounts a ON a.id=m.identity_id
+        JOIN recipient_packages p ON p.scope_id=m.scope_id AND p.device_id=d.id AND p.sequence>=m.admitted_sequence
+        WHERE e.possession_input=e.record AND position(convert_to('device.revoke','UTF8') IN e.record)>0
+        ORDER BY e.device_id LIMIT 1",&[&root]).await.map_err(|_|unavailable())?;
+    let Some(row)=row else{return Ok(None)};
+    let proof=pulchra_server::wire::encode(&V::Array((1usize..=5).map(|i|V::Bytes(row.get(i))).collect()),DecodeLimits::bounded(16384)).map_err(|_|unavailable())?;
+    Ok(Some((row.get(0),proof)))
 }
 
 pub(crate) async fn manage(tx:&tokio_postgres::Transaction<'_>,identity:&Vec<u8>,device:&Vec<u8>,op:&str,v:&Value,now:i64)->Result<Value,Error>{

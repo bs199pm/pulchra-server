@@ -11,12 +11,12 @@ fn identifier(prefix:&str,bytes:&[u8])->Result<String,Error>{
 }
 
 pub async fn record(tx:&Transaction<'_>,root:&Vec<u8>,scope:&Vec<u8>,actor:&Vec<u8>,op:&Vec<u8>,kind:&str,p:&BTreeMap<u64,V>,sequence:i64)->Result<(),Error>{
-    if kind=="channel.create" && p.contains_key(&9){return Ok(())} // Private report discussion.
+    if kind=="channel.create" && (p.contains_key(&9)||matches!(p.get(&4),Some(V::Bytes(b)) if b.len()==36 && b.starts_with(b"MLSG"))){return Ok(())}
     let (action,target)=match kind {
         "conversation.create"=>("community.create","Community".into()),
         "community.appearance"|"rules.publish"|"invite.policy"=>(kind,"Community".into()),
         "invite.create"|"invite.revoke"|"invite.remove"|"invite.decide"=>(kind,"Invitation".into()),
-        "owner.transfer"|"member.admit"|"bot.admit"|"member.unban"|"member.remove"=>{
+        "owner.transfer"|"member.unban"|"member.remove"=>{
             let Some(V::Bytes(member))=p.get(&0) else{return Err(invalid())};
             (kind,identifier("pid_",member)?)
         }
@@ -42,7 +42,7 @@ pub async fn record(tx:&Transaction<'_>,root:&Vec<u8>,scope:&Vec<u8>,actor:&Vec<
             }else{role};
             (action,target)
         }
-        "channel.create"|"channel.metadata"|"channel.delete"|"channel.placement"|"channel.overwrite"|"channel.grant"|"channel.remove"|"channel.anonymous"|"channel.retention"=>(kind,identifier("scope_",scope)?),
+        "channel.create"|"channel.metadata"|"channel.delete"|"channel.placement"|"channel.overwrite"|"channel.grant"|"channel.anonymous"|"channel.retention"=>(kind,identifier("scope_",scope)?),
         _=>return Ok(())
     };
     tx.execute("INSERT INTO community_audit(community,scope_id,operation_id,actor,action,target,accepted_ms)

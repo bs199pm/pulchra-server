@@ -14,6 +14,31 @@ pub const POST:i64=2;
 pub const MANAGE_ROLES:i64=1<<19;
 pub const ASSIGN_ROLES:i64=1<<20;
 
+// Called under the community write lock before applying a role operation.
+// A role assignment can also activate a channel-specific allow or deny.
+pub(crate) async fn affects_view(tx:&Transaction<'_>,scope:&Vec<u8>,kind:&str,p:&BTreeMap<u64,V>)->Result<bool,Error>{
+    let bits=VIEW|ADMIN;
+    match kind {
+        "role.put"=>{
+            if counter(&p[&1])?==0{return Ok(false)}
+            let next=counter(&p[&3])?;
+            let current=tx.query_opt("SELECT permissions FROM roles WHERE scope_id=$1 AND id=$2",
+                &[scope,&fixed(&p[&0])?]).await.map_err(|_|unavailable())?.ok_or_else(conflict)?;
+            Ok((current.get::<_,i64>(0)^next)&bits!=0)
+        }
+        "role.protected"=>Ok(p[&0]==V::Unsigned(1) &&
+            (special(tx,scope,"protected:1").await?.2^counter(&p[&4])?)&bits!=0),
+        "role.assign"|"role.unassign"=>Ok(tx.query_one("SELECT EXISTS(
+            SELECT 1 FROM roles WHERE scope_id=$1 AND id=$2 AND (permissions & $3)<>0
+        ) OR EXISTS(
+            SELECT 1 FROM channel_overwrites o JOIN scopes s ON s.id=o.scope_id
+            WHERE s.parent_id=$1 AND o.subject_kind=1 AND o.subject_id=$2
+              AND ((o.allow_bits | o.deny_bits) & 1)=1
+        )",&[scope,&fixed(&p[&0])?,&bits]).await.map_err(|_|unavailable())?.get(0)),
+        _=>Ok(false),
+    }
+}
+
 pub async fn effective(tx:&Transaction<'_>,scope:&Vec<u8>,identity:&Vec<u8>)->Result<(i64,i64),Error> {
     let member=tx.query_opt("SELECT m.role,i.permissions,i.role_position FROM memberships m LEFT JOIN bot_installations i ON i.scope_id=m.scope_id AND i.identity_id=m.identity_id AND i.active AND i.member_content WHERE m.scope_id=$1 AND m.identity_id=$2",&[scope,identity]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;
     if member.get::<_,String>(0)=="owner" {return Ok((ALL,4294967295));}
@@ -121,7 +146,18 @@ pub async fn apply(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>,kind:&str,p
                 if current.get::<_,i64>(2)&!delegable!=0{return Err(forbidden());}
                 if tx.execute("INSERT INTO role_assignments(scope_id,role_id,identity_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",&[scope,&id,&target]).await.map_err(|_|unavailable())?!=1{return Err(conflict());}
                 tx.execute("UPDATE role_assignments SET granted_sequence=(SELECT committed_sequence FROM scopes WHERE id=$1) WHERE scope_id=$1 AND role_id=$2 AND identity_id=$3",&[scope,&id,&target]).await.map_err(|_|unavailable())?;
-            }else if tx.execute("DELETE FROM role_assignments WHERE scope_id=$1 AND role_id=$2 AND identity_id=$3",&[scope,&id,&target]).await.map_err(|_|unavailable())?!=1{return Err(conflict());}
+            }else{
+                if tx.execute("DELETE FROM role_assignments WHERE scope_id=$1 AND role_id=$2 AND identity_id=$3",&[scope,&id,&target]).await.map_err(|_|unavailable())?!=1{return Err(conflict());}
+            }
+            // Assigning a deny and withdrawing a grant can both remove View.
+            // Keep independent grants and let the pending MLS exit fence writes.
+            tx.execute(concat!("DELETE FROM channel_audience a USING scopes s,channel_overwrites co
+                WHERE a.scope_id=s.id AND s.parent_id=$1 AND s.community_channel_key IS NULL AND s.kind='community' AND a.identity_id=$3
+                AND co.scope_id=s.id AND co.subject_kind=1 AND co.subject_id=$2 AND ((CASE WHEN $4::boolean THEN co.deny_bits ELSE co.allow_bits END) & 1)=1
+                AND NOT EXISTS(SELECT 1 FROM report_cases WHERE discussion_scope_id=s.id)
+                AND NOT EXISTS(SELECT 1 FROM operation_receipts r WHERE r.scope_id=s.id AND r.sequence=1 AND r.identity_id=$3)
+                AND NOT EXISTS(SELECT 1 FROM channel_overwrites o WHERE o.scope_id=s.id AND o.subject_kind=2 AND o.subject_id=$3 AND (o.allow_bits & 1)=1)
+                AND NOT ",crate::channels::implicit_view!("$3")," AND NOT ",crate::channels::role_view!("$3")),&[scope,&id,&target,&(kind=="role.assign")]).await.map_err(|_|unavailable())?;
         },
         _=>return Err(invalid()),
     }
