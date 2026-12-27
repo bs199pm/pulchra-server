@@ -3,7 +3,10 @@ use crate::auth::{Error,unavailable};
 use tokio_postgres::Transaction;
 pub async fn community(tx:&Transaction<'_>,scope:&Vec<u8>,sequence:i64)->Result<(),Error>{
     tx.execute("DELETE FROM community_audit WHERE community=$1",&[scope]).await.map_err(|_|unavailable())?;
+    tx.execute("DELETE FROM category_overwrites WHERE scope_id=$1",&[scope]).await.map_err(|_|unavailable())?;
     tx.execute("DELETE FROM channel_groups WHERE scope_id=$1",&[scope]).await.map_err(|_|unavailable())?;
+    tx.execute("DELETE FROM community_invite_slugs WHERE scope_id=$1",&[scope]).await.map_err(|_|unavailable())?;
+    tx.execute("DELETE FROM community_offences WHERE scope_id=$1",&[scope]).await.map_err(|_|unavailable())?;
     tx.execute("DELETE FROM community_catalog_assets WHERE scope_id=$1",&[scope]).await.map_err(|_|unavailable())?;
     tx.execute("DELETE FROM community_rules WHERE scope_id=$1",&[scope]).await.map_err(|_|unavailable())?;
     tx.execute("DELETE FROM community_listings WHERE scope_id=$1",&[scope]).await.map_err(|_|unavailable())?;
