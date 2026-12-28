@@ -32,7 +32,7 @@ def build_native(version, offline):
     if (platform.system(), platform.machine()) != ('Darwin', 'arm64'):
         raise RuntimeError('Expected an Apple silicon macOS builder')
     env = dict(os.environ, PATH=str(Path.home() / '.cargo/bin') + ':' + os.environ['PATH'],
-               XDG_CACHE_HOME=str(ROOT.parent / 'cache'), RUSTFLAGS='-D warnings', RUSTUP_AUTO_INSTALL='0')
+               XDG_CACHE_HOME=str(ROOT.parent.parent / 'cache'), RUSTFLAGS='-D warnings', RUSTUP_AUTO_INSTALL='0')
     guard = [sys.executable, 'tools/cargo_guard.py']
     def run_guard(*args):
         subprocess.run([*guard, *args], cwd=ROOT, env=env, stdout=sys.stderr, check=True)
@@ -90,8 +90,11 @@ def build_remote(version, offline):
                     raise ValueError(f'Redirected build input: {relative}')
                 if file.is_file():
                     tar.add(file, relative, recursive=False)
-        command = ('set -eu; work=$(mktemp -d "${TMPDIR:-/tmp}/pulchra-build.XXXXXXXX"); trap \'rm -rf "$work"\' EXIT; '
-                   'mkdir "$work/source" "$work/tmp"; export TMPDIR="$work/tmp" PYTHONDONTWRITEBYTECODE=1; cd "$work/source"; tar -xzf -; '
+        # Cargo guard keys the cache by absolute checkout path. Acquire a
+        # fresh, exclusive checkout there, preserving only the sibling cache.
+        command = ('set -eu; umask 077; base="$HOME/Library/Caches/Pulchra/native-server"; '
+                   'mkdir -p "$base"; work="$base/build"; mkdir "$work"; trap \'rm -rf "$work"\' EXIT; '
+                   'mkdir "$work/source" "$work/tmp"; export TMPDIR="$work/tmp" PYTHONDONTWRITEBYTECODE=1; cd "$work/source"; tar -mxzf -; '
                    f'python3 tools/build_macos_release.py --native --version {version}')
         if offline:
             command += ' --offline'
