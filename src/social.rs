@@ -84,12 +84,12 @@ pub async fn pair(State(config):State<Arc<Config>>,headers:HeaderMap,Path(id):Pa
 #[serde(deny_unknown_fields)]
 pub(crate) struct Page{kind:String,after:String,limit:u32}
 pub async fn edges(State(config):State<Arc<Config>>,headers:HeaderMap,Path(id):Path<String>,query:Result<Query<Page>,QueryRejection>)->Result<Json<Value>,Error>{
-    let Query(page)=query.map_err(|_|invalid())?;if !(1..=100).contains(&page.limit)||!matches!(page.kind.as_str(),"following"|"followers"|"requests"|"blocks"){return Err(invalid());}
+    let Query(page)=query.map_err(|_|invalid())?;if !(1..=100).contains(&page.limit)||!matches!(page.kind.as_str(),"following"|"followers"|"requests"|"sentRequests"|"blocks"){return Err(invalid());}
     let target=parse_id("pid_",&id).map_err(|_|invalid())?.to_vec();let after=if page.after.is_empty(){vec![0;32]}else{parse_id("pid_",&page.after).map_err(|_|invalid())?.to_vec()};
-    let mut connection=storage::connect_ready(&config).await.map_err(|_|unavailable())?;let tx=connection.client.transaction().await.map_err(|_|unavailable())?;let actor=auth::authenticate(&tx,&config,&headers).await?;let viewer=actor.identity.to_vec();let private=page.kind=="requests"||page.kind=="blocks";if private&&viewer!=target{return Err(forbidden());}
+    let mut connection=storage::connect_ready(&config).await.map_err(|_|unavailable())?;let tx=connection.client.transaction().await.map_err(|_|unavailable())?;let actor=auth::authenticate(&tx,&config,&headers).await?;let viewer=actor.identity.to_vec();let private=matches!(page.kind.as_str(),"requests"|"sentRequests"|"blocks");if private&&viewer!=target{return Err(forbidden());}
     if crate::bots::is_bot(&tx,&target).await? || blocked(&tx,&viewer,&target).await?{return Err(forbidden());}
     if viewer!=target{tx.query_opt("SELECT identity_id FROM profiles WHERE identity_id=$1 AND kind='profile.publish' AND listed",&[&target]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;}
-    let (owner,other)=if page.kind=="following"||page.kind=="blocks"{("actor","target")}else{("target","actor")};let kind=if page.kind=="blocks"{"block"}else{"follow"};let state=if page.kind=="requests"{"pending"}else{"active"};
+    let (owner,other)=if matches!(page.kind.as_str(),"following"|"sentRequests"|"blocks"){("actor","target")}else{("target","actor")};let kind=if page.kind=="blocks"{"block"}else{"follow"};let state=if matches!(page.kind.as_str(),"requests"|"sentRequests"){"pending"}else{"active"};
     // Count only the same currently visible edges returned by this authorized list.
     let count_sql=format!("SELECT count(*) FROM social_edges e JOIN accounts a ON a.id=e.{other} WHERE e.{owner}=$1 AND e.kind=$2 AND e.state=$3 AND a.active AND NOT EXISTS(SELECT 1 FROM bot_identities bot WHERE bot.identity_id=a.id) AND($5 OR NOT EXISTS(SELECT 1 FROM social_edges b WHERE b.kind='block' AND((b.actor=$4 AND b.target=e.{other})OR(b.target=$4 AND b.actor=e.{other}))))");
     let total:i64=tx.query_one(&count_sql,&[&target,&kind,&state,&viewer,&(page.kind=="blocks")]).await.map_err(|_|unavailable())?.get(0);
