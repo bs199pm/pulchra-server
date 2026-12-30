@@ -13,6 +13,7 @@ pub const VIEW:i64=1;
 pub const POST:i64=2;
 pub const MANAGE_ROLES:i64=1<<19;
 pub const ASSIGN_ROLES:i64=1<<20;
+pub const MANAGE_CHANNEL_RETENTION:i64=1<<44;
 
 // Called under the community write lock before applying a role operation.
 // A role assignment can also activate a channel-specific allow or deny.

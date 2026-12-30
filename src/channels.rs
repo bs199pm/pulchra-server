@@ -301,7 +301,7 @@ pub async fn apply(tx:&Transaction<'_>,scope:&Vec<u8>,root:&Vec<u8>,actor:&Vec<u
         },
         "channel.retention"=>{
             if tx.query_one("SELECT kind FROM scopes WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?.get::<_,String>(0)!="community"{return Err(forbidden())}
-            require(tx,scope,root,actor,p::ADMIN|(1<<37)).await?;
+            require(tx,scope,root,actor,p::MANAGE_CHANNEL_RETENTION).await?;
             let days=counter(&payload[&0])?;let days=if days==0{None}else{Some(days as i32)};
             tx.execute("UPDATE scopes SET retention_days=$2,retention_sequence=committed_sequence WHERE id=$1",&[scope,&days]).await.map_err(|_|unavailable())?;
         },
@@ -551,6 +551,6 @@ pub async fn retention(State(config):State<Arc<Config>>,headers:HeaderMap,Path(s
  require_device(&tx,&id,&root,&actor.identity.to_vec(),&actor.device.to_vec(),p::VIEW).await?;
  let (bits,_)=effective(&tx,&id,&root,&actor.identity.to_vec()).await?;
  let row=tx.query_one("SELECT revision,retention_days,retention_sequence FROM scopes WHERE id=$1",&[&id]).await.map_err(|_|unavailable())?;
- let result=json!({"scopeId":scope,"scopeRevision":row.get::<_,i64>(0).to_string(),"days":row.get::<_,Option<i32>>(1),"sequence":row.get::<_,Option<i64>>(2).map(|n|n.to_string()),"canManage":bits&(p::ADMIN|(1<<37))==(p::ADMIN|(1<<37))});
+ let result=json!({"scopeId":scope,"scopeRevision":row.get::<_,i64>(0).to_string(),"days":row.get::<_,Option<i32>>(1),"sequence":row.get::<_,Option<i64>>(2).map(|n|n.to_string()),"canManage":bits&p::MANAGE_CHANNEL_RETENTION!=0});
  tx.commit().await.map_err(|_|unavailable())?;Ok(Json(result))
 }
