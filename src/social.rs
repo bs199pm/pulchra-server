@@ -45,11 +45,28 @@ pub async fn update(State(config):State<Arc<Config>>,headers:HeaderMap,request:R
         }
         pair_lock(&tx,&identity,&target,true).await?;
         let (low,high)=pair_ids(&identity,&target);tx.execute("INSERT INTO social_pairs(low_id,high_id) VALUES($1,$2) ON CONFLICT DO NOTHING",&[&low,&high]).await.map_err(|_|unavailable())?;
-        let current:i64=tx.query_one("SELECT revision FROM social_pairs WHERE low_id=$1 AND high_id=$2 FOR UPDATE",&[&low,&high]).await.map_err(|_|unavailable())?.get(0);if expected!=current{return Err(conflict());}revision=current.checked_add(1).ok_or_else(conflict)?;
+        let current:i64=tx.query_one("SELECT revision FROM social_pairs WHERE low_id=$1 AND high_id=$2 FOR UPDATE",&[&low,&high]).await.map_err(|_|unavailable())?.get(0);
+        if expected>current{return Err(conflict());}
+        if expected<current {
+            // Follow A -> B is changed by A's follow.set and B's decision or removal.
+            // A block invalidates both directions, but only its author can undo it.
+            let (from,to)=if kind=="follow.set"{(&identity,&target)}else{(&target,&identity)};
+            let independent:i64=tx.query_one(
+                "SELECT count(*) FROM social_events
+                 WHERE ((actor=$1 AND target=$2) OR (actor=$2 AND target=$1))
+                 AND revision>$3 AND revision<=$4 AND
+                 CASE WHEN $5 THEN kind<>'block.set' OR actor<>$6
+                      ELSE (kind='follow.set' AND actor=$2)
+                        OR (kind IN ('follow.decide','follower.remove') AND actor=$1) END",
+                &[from,to,&expected,&current,&(kind=="block.set"),&identity]
+            ).await.map_err(|_|unavailable())?.get(0);
+            if independent!=current-expected{return Err(conflict());}
+        }
+        revision=current.checked_add(1).ok_or_else(conflict)?;
         if kind!="block.set"&&blocked(&tx,&identity,&target).await?{return Err(forbidden());}
         match kind.as_str(){
             "block.set"=>{
-                tx.execute("DELETE FROM social_edges WHERE kind='follow' AND((actor=$1 AND target=$2)OR(actor=$2 AND target=$1))",&[&identity,&target]).await.map_err(|_|unavailable())?;
+                if value{tx.execute("DELETE FROM social_edges WHERE kind='follow' AND((actor=$1 AND target=$2)OR(actor=$2 AND target=$1))",&[&identity,&target]).await.map_err(|_|unavailable())?;}
                 if value{tx.execute("INSERT INTO social_edges VALUES($1,$2,'block','active') ON CONFLICT DO NOTHING",&[&identity,&target]).await.map_err(|_|unavailable())?;}else{tx.execute("DELETE FROM social_edges WHERE actor=$1 AND target=$2 AND kind='block'",&[&identity,&target]).await.map_err(|_|unavailable())?;}state=if value{"blocked"}else{"unblocked"};
             },
             "follow.set"=>{

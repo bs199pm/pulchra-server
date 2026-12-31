@@ -38,9 +38,9 @@ pub async fn invite(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>,target:&Ve
     if kind=="direct" && count>=2 && tx.query_opt("SELECT 1 FROM memberships WHERE scope_id=$1 AND NOT accepted",&[scope]).await.map_err(|_|unavailable())?.is_some(){return Err(conflict())}
     Ok(())
 }
-pub async fn inspect(State(config):State<Arc<Config>>,headers:HeaderMap,Path(scope):Path<String>)->Result<Json<Value>,Error>{
+pub async fn inspect(State(config):State<Arc<Config>>,headers:HeaderMap,Path(scope):Path<String>,axum::extract::RawQuery(query):axum::extract::RawQuery)->Result<Json<Value>,Error>{
     let scope=parse_id("scope_",&scope).map_err(|_|invalid())?.to_vec();let mut connection=storage::connect_ready(&config).await.map_err(|_|unavailable())?;let tx=connection.client.transaction().await.map_err(|_|unavailable())?;let actor=auth::authenticate(&tx,&config,&headers).await?;let root=channels::lock(&tx,&scope,false).await?;channels::require_device(&tx,&scope,&root,&actor.identity.to_vec(),&actor.device.to_vec(),1).await?;
-    let row=tx.query_one("SELECT kind,revision,key_epoch,archived_direct FROM scopes WHERE id=$1",&[&scope]).await.map_err(|_|unavailable())?;let kind:String=row.get(0);if kind=="community"{return Err(invalid());}
+    let row=tx.query_one("SELECT kind,revision,key_epoch,archived_direct,committed_sequence FROM scopes WHERE id=$1",&[&scope]).await.map_err(|_|unavailable())?;let kind:String=row.get(0);if kind=="community"{return Err(invalid());}
     let rows=tx.query("SELECT identity_id,role,accepted,ignored_at FROM memberships WHERE scope_id=$1 ORDER BY identity_id LIMIT 200",&[&scope]).await.map_err(|_|unavailable())?;let mut members=Vec::new();for row in rows{let id:Vec<u8>=row.get(0);members.push(json!({"identityId":human_id("pid_",&id.as_slice().try_into().map_err(|_|unavailable())?),"role":row.get::<_,String>(1),"accepted":row.get::<_,bool>(2),"ignoredAt":row.get::<_,Option<i64>>(3).map(|n|n.to_string())}));}
     // Account deletion changes the roster without a signed DM event. Version
     // this terminal catalog view separately from the verified event sequence.
@@ -51,7 +51,11 @@ pub async fn inspect(State(config):State<Arc<Config>>,headers:HeaderMap,Path(sco
         members[0]["role"]=json!("owner");
         revision=revision.checked_add(1).ok_or_else(conflict)?;
     }
-    let result=json!({"kind":kind,"revision":revision.to_string(),"keyEpoch":row.get::<_,i64>(2).to_string(),"members":members});tx.commit().await.map_err(|_|unavailable())?;Ok(Json(result))
+    let mut result=json!({"kind":kind,"revision":revision.to_string(),"keyEpoch":row.get::<_,i64>(2).to_string(),"members":members});
+    if query.as_deref()==Some("includeThrough=true"){
+        result["through"]=json!(row.get::<_,i64>(4).to_string());
+    }
+    tx.commit().await.map_err(|_|unavailable())?;Ok(Json(result))
 }
 
 fn invite_policy(value:&V)->Result<Option<i64>,Error>{

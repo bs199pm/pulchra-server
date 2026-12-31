@@ -142,7 +142,13 @@ pub async fn create(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>,device:&Ve
     if let Some(value)=payload.get(&9){crate::reports::discussion_create_authorize(tx,&fixed(value)?,&parent,scope,actor).await?;}else{crate::bots::content_gate(tx,&parent,actor,None,1|(1<<4)).await?;if mask&(1<<4)==0{return Err(forbidden());}}
     let anonymous=matches!(payload.get(&5),Some(V::Bool(true)));if anonymous&&mask&(1<<5)==0{return Err(forbidden())}
     let existing=tx.query_opt("SELECT parent_id FROM scopes WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?;
-    if existing.is_none()&&row.get::<_,i64>(0)!=expected{return Err(conflict());}
+    // A new shared channel has no prior state to overwrite. The parent lock
+    // protects current permissions, category inheritance and the key epoch
+    // checked below. Separate audiences still depend on a membership snapshot.
+    let current=row.get::<_,i64>(0);
+    if existing.is_none() && (expected<1 || expected>current || wrapped.is_none() && expected!=current){
+        return Err(conflict());
+    }
     let V::Bool(private)=payload[&2] else {return Err(invalid());};let V::Bytes(metadata)=&payload[&3] else {return Err(invalid());};
     let calling=!matches!(payload.get(&6),Some(V::Bool(false)));
     let group=match payload.get(&7){None|Some(V::Null)=>None,Some(value)=>Some(crate::channel_groups::id(value)?)};

@@ -152,7 +152,8 @@ pub async fn save(
         )
         .await
         .map_err(|_| unavailable())?;
-    if state.get::<_, i64>(0) != expected || state.get::<_, i64>(1) != epoch {
+    // The audience and template version are compared below under the community lock.
+    if !(1..=state.get::<_, i64>(0)).contains(&expected) || state.get::<_, i64>(1) != epoch {
         return Err(conflict());
     }
     let mut seen = HashSet::new();
@@ -343,7 +344,7 @@ pub async fn grant(State(config):State<Arc<Config>>,headers:HeaderMap,Path(scope
     community(&tx,&root,true).await?;access(&tx,&root,&author,&device,MANAGE).await?;access(&tx,&root,&recipient,&target,READ).await?;
     crate::report_preparations::credentials(&tx,&recipient,&target).await?;
     let state=tx.query_one("SELECT revision,key_epoch FROM scopes WHERE id=$1",&[&root]).await.map_err(|_|unavailable())?;
-    if state.get::<_,i64>(0)!=revision||state.get::<_,i64>(1)!=epoch{return Err(conflict())}
+    if !(1..=state.get::<_,i64>(0)).contains(&revision)||state.get::<_,i64>(1)!=epoch{return Err(conflict())}
     if tx.query_opt("SELECT 1 FROM punishment_templates t JOIN punishment_template_keys k USING(root_id,template_id,version) WHERE t.root_id=$1 AND t.template_id=$2 AND t.version=$3 AND t.operation_id=$4 AND k.device_id=$5",&[&root,&template,&version,&source,&device]).await.map_err(|_|unavailable())?.is_none(){return Err(forbidden())}
     tx.execute("INSERT INTO punishment_template_keys VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(root_id,template_id,version,device_id) DO NOTHING",&[&root,&template,&version,&target,&bytes,&ed,&ml]).await.map_err(|_|unavailable())?;
     tx.commit().await.map_err(|_|unavailable())?;Ok(Json(json!({"saved":true})))
