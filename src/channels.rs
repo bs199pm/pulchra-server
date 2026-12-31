@@ -64,6 +64,8 @@ macro_rules! private_candidate {
     ($who:literal) => { concat!("(EXISTS(SELECT 1 FROM channel_overwrites o WHERE o.scope_id=s.id
         AND o.subject_kind=2 AND o.subject_id=", $who," AND o.pending_view AND (o.allow_bits & 1)=1)
         OR EXISTS(SELECT 1 FROM channel_audience current_reader WHERE current_reader.scope_id=s.id AND current_reader.identity_id=", $who,")
+        OR (NOT s.private AND EXISTS(SELECT 1 FROM memberships owner_member
+            WHERE owner_member.scope_id=s.parent_id AND owner_member.role='owner' AND owner_member.identity_id=", $who, "))
         OR ",crate::channels::role_view!($who)," OR ",crate::channels::implicit_view!($who),")") };
 }
 pub(crate) use private_candidate;
