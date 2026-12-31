@@ -52,7 +52,11 @@ pub async fn inspect(State(config):State<Arc<Config>>,headers:HeaderMap,Path(sco
         revision=revision.checked_add(1).ok_or_else(conflict)?;
     }
     let mut result=json!({"kind":kind,"revision":revision.to_string(),"keyEpoch":row.get::<_,i64>(2).to_string(),"members":members});
-    if query.as_deref()==Some("includeThrough=true"){
+    // Older hosts require an exact set of fields in the authority snapshot.
+    if query.as_deref()==Some("includeThrough=true&includeArchive=true") && row.get::<_,bool>(3) {
+        result["archivedDirect"]=json!(true);
+    }
+    if matches!(query.as_deref(),Some("includeThrough=true"|"includeThrough=true&includeArchive=true")){
         result["through"]=json!(row.get::<_,i64>(4).to_string());
     }
     tx.commit().await.map_err(|_|unavailable())?;Ok(Json(result))

@@ -461,7 +461,8 @@ pub async fn list(State(config):State<Arc<Config>>,headers:HeaderMap,Path(root):
         (s.community_channel_key IS NULL AND a.identity_id IS NULL AND d.id IS NULL) AS pending,
         (s.community_channel_key IS NULL AND d.id IS NULL AND NOT EXISTS(SELECT 1 FROM recipient_packages p WHERE p.scope_id=COALESCE(s.mls_source,s.id) AND p.device_id=$5)),
         (SELECT sha256(q.record) FROM community_destinations q JOIN memberships m ON m.scope_id=s.parent_id AND m.identity_id=$2
-          WHERE q.scope_id=COALESCE(s.mls_source,s.id) AND q.device_id=$5 AND q.epoch=m.admitted_sequence),s.mls_source
+          WHERE q.scope_id=COALESCE(s.mls_source,s.id) AND q.device_id=$5 AND q.epoch=m.admitted_sequence),s.mls_source,
+        s.retention_days,s.retention_sequence
         FROM scopes s LEFT JOIN channel_audience a ON a.scope_id=COALESCE(s.mls_source,s.id) AND a.identity_id=$2
         LEFT JOIN report_cases d ON d.discussion_scope_id=s.id
         WHERE s.parent_id=$1 AND NOT s.deleted AND NOT s.mls_group AND s.kind='community'
@@ -487,6 +488,8 @@ pub async fn list(State(config):State<Arc<Config>>,headers:HeaderMap,Path(root):
                 return Ok(Some(json!({"scope":human_id("scope_",&bytes),"pendingGrant":true,"sourceGroup":row.get::<_,Option<Vec<u8>>>(9).and_then(|_|row.get::<_,Option<Vec<u8>>>(4)).map(|g|crate::channel_groups::text(&g)),"source":row.get::<_,Option<Vec<u8>>>(9).map(|v|human_id("scope_",v.as_slice().try_into().unwrap())),"queuedRequest":row.get::<_,Option<Vec<u8>>>(8).map(|hash|STANDARD.encode(hash))})));
             }
             let mut item=json!({"scope":human_id("scope_",&bytes),"permissions":permissions,"metadata":STANDARD.encode(row.get::<_,Vec<u8>>(1)),"revision":row.get::<_,i64>(2).to_string(),"keyEpoch":row.get::<_,i64>(3).to_string(),"groupId":row.get::<_,Option<Vec<u8>>>(4).map(|id|format!("cg_{}",id.iter().map(|b|format!("{b:02x}")).collect::<String>())),"position":row.get::<_,i32>(5)});
+            item["retentionDays"]=json!(row.get::<_,Option<i32>>(10));
+            item["retentionSequence"]=json!(row.get::<_,Option<i64>>(11).map(|n|n.to_string()));
             if page.unread {
                 // Same audience and device checks as the standalone read-state request.
                 let range=tx.query_one("SELECT retained_after,committed_sequence FROM scopes WHERE id=$1",&[&scope]).await.map_err(|_|unavailable())?;
