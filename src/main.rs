@@ -228,6 +228,8 @@ async fn run() -> Result<(), &'static str> {
         .route("/v1/scopes/{scope}/key-grants/{sequence}",get(history::fetch))
         .route("/v1/scopes/{scope}/history-work",get(history::work).post(history::advance))
         .route("/v1/scopes/{scope}/ownership",get(ownership::inspect))
+        .route("/v1/dm-destinations",post(conversation_requests::publish))
+        .route("/v1/dm-destinations/{request}",post(conversation_requests::claim))
         .route("/v1/conversation-requests",get(conversation_requests::list).post(conversation_requests::request))
         .route("/v1/conversation-requests/{request}",post(conversation_requests::ready))
         .route("/v1/community-destinations",post(prekeys::community_destination))

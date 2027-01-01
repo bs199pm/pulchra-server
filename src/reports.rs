@@ -34,8 +34,12 @@ pub async fn discussion_permissions(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Ve
 }
 // Called from channel authority; original sources cannot themselves be report scopes.
 pub async fn private_gate(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>,device:Option<&Vec<u8>>,needed:i64)->Result<bool,Error>{
- if let Some(bits)=discussion_permissions(tx,scope,actor,device).await?{if bits&needed!=needed{return Err(forbidden())}return Ok(true)}
- if tx.query_typed_opt("SELECT id FROM report_cases WHERE id=$1",&[(scope,Type::BYTEA)]).await.map_err(|_|unavailable())?.is_none(){return Ok(false);}let c=case(tx,scope).await?;
+ let kind=tx.query_typed_one("SELECT EXISTS(SELECT 1 FROM report_cases WHERE discussion_scope_id=$1),EXISTS(SELECT 1 FROM report_cases WHERE id=$1)",&[(scope,Type::BYTEA)]).await.map_err(|_|unavailable())?;
+ if kind.get::<_,bool>(0){
+  let bits=discussion_permissions(tx,scope,actor,device).await?.ok_or_else(forbidden)?;
+  if bits&needed!=needed{return Err(forbidden())}return Ok(true)
+ }
+ if !kind.get::<_,bool>(1){return Ok(false);}let c=case(tx,scope).await?;
  if actor==&c.reporter{let required=1|if needed&!1!=0{SUBMIT}else{0};if let Some(device)=device{channels::require_device(tx,&c.root,&c.root,actor,device,required).await?;}else{channels::require(tx,&c.root,&c.root,actor,required).await?;}sources_access(tx,scope,actor,device).await?;}else{staff(tx,scope,&c,actor,device,needed&!1!=0).await?;}Ok(true)
 }
 pub async fn operation_gate(tx:&Transaction<'_>,scope:&Vec<u8>,kind:&str,p:&BTreeMap<u64,V>)->Result<(),Error>{

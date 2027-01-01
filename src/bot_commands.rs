@@ -38,8 +38,17 @@ pub async fn catalog(State(config):State<Arc<Config>>,headers:HeaderMap,request:
  let mut devices=HashSet::new();for capsule in capsules{let V::Array(c)=capsule else{return Err(invalid());};if c.len()!=3{return Err(invalid());}let identity=fixed(&c[0])?;let recipient=fixed(&c[1])?;package(&c[2])?;let V::Bytes(bytes)=&c[2] else{return Err(invalid());};if !devices.insert(recipient.clone()){return Err(invalid());}crate::history::eligible(&tx,&scope,&root,&identity,&recipient).await?;tx.execute("INSERT INTO bot_catalog_keys VALUES($1,$2,$3,$4,$5)",&[&scope,&bot,&identity,&recipient,bytes]).await.map_err(|_|unavailable())?;}
  tx.execute("INSERT INTO bot_catalog_receipts VALUES($1,$2,$3,$4,$5)",&[&scope,&bot,&op,&hash,&next]).await.map_err(|_|unavailable())?;tx.commit().await.map_err(|_|unavailable())?;Ok((StatusCode::CREATED,Json(json!({"catalogRevision":next.to_string()}))))
 }
-pub async fn get_catalog(State(config):State<Arc<Config>>,headers:HeaderMap,Path((scope,bot)):Path<(String,String)>)->Result<(StatusCode,Json<Value>),Error>{let scope=parse_id("scope_",&scope).map_err(|_|invalid())?.to_vec();let bot=parse_id("pid_",&bot).map_err(|_|invalid())?.to_vec();let mut connection=storage::connect_ready(&config).await.map_err(|_|unavailable())?;let tx=connection.client.transaction().await.map_err(|_|unavailable())?;let actor=auth::authenticate(&tx,&config,&headers).await?;let root=channels::lock(&tx,&scope,false).await?;if root!=scope{return Err(invalid());}let row=tx.query_opt("SELECT c.record,c.ed_signature,c.ml_signature,c.device_id,c.installation_id,c.revision,c.community_readable FROM bot_catalogs c WHERE c.scope_id=$1 AND c.bot_id=$2",&[&scope,&bot]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;let device:Vec<u8>=row.get(3);let installation:Vec<u8>=row.get(4);if command_gate(&tx,&scope,&root,&bot,&device,3).await?!=installation{return Err(forbidden());}if actor.identity.as_slice()==bot{if actor.device.as_slice()!=device{return Err(forbidden());}}else{channels::require_device(&tx,&scope,&root,&actor.identity.to_vec(),&actor.device.to_vec(),1).await?;}
- let capsule=tx.query_opt("SELECT capsule FROM bot_catalog_keys WHERE scope_id=$1 AND bot_id=$2 AND identity_id=$3 AND device_id=$4",&[&scope,&bot,&actor.identity.to_vec(),&actor.device.to_vec()]).await.map_err(|_|unavailable())?.map(|r|r.get::<_,Vec<u8>>(0));let ready=capsule.is_some()||row.get::<_,bool>(6);let result=json!({"catalogRevision":row.get::<_,i64>(5).to_string(),"catalog":crate::history::envelope(&tx,&row).await?,"keyStatus":if ready{"available"}else{"pending_client_grant"},"keyPackage":capsule.map(|b|STANDARD.encode(b))});tx.commit().await.map_err(|_|unavailable())?;Ok((if ready{StatusCode::OK}else{StatusCode::ACCEPTED},Json(result)))
+pub async fn get_catalog(State(config):State<Arc<Config>>,headers:HeaderMap,Path((scope,bot)):Path<(String,String)>)->Result<(StatusCode,Json<Value>),Error>{let scope=parse_id("scope_",&scope).map_err(|_|invalid())?.to_vec();let bot=parse_id("pid_",&bot).map_err(|_|invalid())?.to_vec();let mut connection=storage::connect_ready(&config).await.map_err(|_|unavailable())?;let tx=connection.client.transaction().await.map_err(|_|unavailable())?;let actor=auth::authenticate(&tx,&config,&headers).await?;let root=channels::lock(&tx,&scope,false).await?;if root!=scope{return Err(invalid());}
+ let result=catalog_for_device(&tx,&scope,&bot,&actor).await?;
+ tx.commit().await.map_err(|_|unavailable())?;
+ Ok(result)
+}
+
+// Both endpoints enforce the root policy and device-specific key grant.
+async fn catalog_for_device(tx:&Transaction<'_>,scope:&Vec<u8>,bot:&Vec<u8>,actor:&pulchra_server::security::Certificate)->Result<(StatusCode,Json<Value>),Error>{
+ let row=tx.query_opt("SELECT c.record,c.ed_signature,c.ml_signature,c.device_id,c.installation_id,c.revision,c.community_readable FROM bot_catalogs c WHERE c.scope_id=$1 AND c.bot_id=$2",&[scope,bot]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;let device:Vec<u8>=row.get(3);let installation:Vec<u8>=row.get(4);if command_gate(tx,scope,scope,bot,&device,3).await?!=installation{return Err(forbidden());}if actor.identity.as_slice()==bot.as_slice(){if actor.device.as_slice()!=device{return Err(forbidden());}}else{channels::require_device(tx,scope,scope,&actor.identity.to_vec(),&actor.device.to_vec(),1).await?;}
+ let capsule=tx.query_opt("SELECT capsule FROM bot_catalog_keys WHERE scope_id=$1 AND bot_id=$2 AND identity_id=$3 AND device_id=$4",&[scope,bot,&actor.identity.to_vec(),&actor.device.to_vec()]).await.map_err(|_|unavailable())?.map(|r|r.get::<_,Vec<u8>>(0));let ready=capsule.is_some()||row.get::<_,bool>(6);let result=json!({"catalogRevision":row.get::<_,i64>(5).to_string(),"catalog":crate::history::envelope(tx,&row).await?,"keyStatus":if ready{"available"}else{"pending_client_grant"},"keyPackage":capsule.map(|b|STANDARD.encode(b))});
+ Ok((if ready{StatusCode::OK}else{StatusCode::ACCEPTED},Json(result)))
 }
 
 pub fn validate_action(kind:&str,p:&BTreeMap<u64,V>)->Result<(),Error>{fields(p,if kind=="message.displayed"{2}else{1})?;fixed(&p[&0])?;if kind=="message.displayed"&&counter(&p[&1])?>86400000{return Err(invalid());}Ok(())}
@@ -89,9 +98,12 @@ pub async fn pending(State(config):State<Arc<Config>>, headers:HeaderMap, Path(s
     tx.commit().await.map_err(|_|unavailable())?;
     Ok(Json(json!({"items":items,"next":next})))
 }
-// Discovery returns identifiers only. Existing catalog reads still authorize and
-// deliver independently encrypted, device-addressed packets.
-pub async fn list_catalogs(State(config):State<Arc<Config>>,headers:HeaderMap,Path(scope):Path<String>,axum::extract::Query(query):axum::extract::Query<CatalogPageQuery>)->Result<Json<Value>,Error>{
+// Discovery defaults to IDs. The first signed catalog may be requested with
+// the page and requires the same device authorization as an individual read.
+#[derive(Deserialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct CatalogListQuery{#[serde(default)]after:String,#[serde(default)]include_first:bool}
+pub async fn list_catalogs(State(config):State<Arc<Config>>,headers:HeaderMap,Path(scope):Path<String>,axum::extract::Query(query):axum::extract::Query<CatalogListQuery>)->Result<Json<Value>,Error>{
  let source=parse_id("scope_",&scope).map_err(|_|invalid())?.to_vec();let after=if query.after.is_empty(){Vec::new()}else{parse_id("pid_",&query.after).map_err(|_|invalid())?.to_vec()};
  let mut connection=storage::connect_ready(&config).await.map_err(|_|unavailable())?;let tx=connection.client.transaction().await.map_err(|_|unavailable())?;let actor=auth::authenticate(&tx,&config,&headers).await?;
  let root=channels::lock(&tx,&source,false).await?;channels::require_device(&tx,&source,&root,&actor.identity.to_vec(),&actor.device.to_vec(),1).await?;
@@ -102,5 +114,14 @@ pub async fn list_catalogs(State(config):State<Arc<Config>>,headers:HeaderMap,Pa
   match command_gate(&tx,&source,&root,&bot,&device,3).await{Ok(installation) if installation==row.get::<_,Vec<u8>>(2)=>items.push(id),Ok(_)=>{},Err(Error(status,_)) if status==StatusCode::FORBIDDEN=>{
   },Err(e)=>return Err(e)}
  }
- tx.commit().await.map_err(|_|unavailable())?;Ok(Json(json!({"scopeId":scope,"rootScopeId":pulchra_server::security::human_id("scope_",&root.as_slice().try_into().map_err(|_|unavailable())?),"permissions":permissions.to_string(),"items":items,"next":if more{next}else{None}})))
+
+ // Bound the optional inline response to one envelope regardless of page size.
+ let first=if query.include_first && !items.is_empty(){
+  let bot=parse_id("pid_",&items[0]).map_err(|_|unavailable())?.to_vec();
+  let (_,Json(catalog))=catalog_for_device(&tx,&root,&bot,&actor).await?;
+  Some(catalog)
+ }else{None};
+ tx.commit().await.map_err(|_|unavailable())?;let mut page=json!({"scopeId":scope,"rootScopeId":pulchra_server::security::human_id("scope_",&root.as_slice().try_into().map_err(|_|unavailable())?),"permissions":permissions.to_string(),"items":items,"next":if more{next}else{None}});
+ if let Some(catalog)=first{page["firstCatalog"]=catalog;}
+ Ok(Json(page))
 }

@@ -74,9 +74,11 @@ pub(crate) use private_candidate;
 /// Parent is immutable. Always lock parent before child, so changes to community
 /// roles/membership cannot race an authorization decision or a child commit.
 pub async fn lock(tx:&Transaction<'_>,scope:&Vec<u8>,write:bool)->Result<Vec<u8>,Error>{
-    let row=tx.query_typed_opt("SELECT parent_id FROM scopes WHERE id=$1",&[(scope,Type::BYTEA)]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;
+    // Lock the parent during discovery, before acquiring the child lock.
+    // Keep expiry evaluation in a fresh statement after both locks.
+    let row=tx.query_typed_opt("SELECT s.parent_id,(SELECT p.id FROM scopes p WHERE p.id=s.parent_id FOR SHARE) FROM scopes s WHERE s.id=$1",&[(scope,Type::BYTEA)]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;
     let parent:Option<Vec<u8>>=row.get(0);
-    if let Some(parent)=&parent {tx.query_typed_one("SELECT id FROM scopes WHERE id=$1 FOR SHARE",&[(parent,Type::BYTEA)]).await.map_err(|_|unavailable())?;}
+    if parent!=row.get::<_,Option<Vec<u8>>>(1){return Err(unavailable())}
     tx.query_typed_one(if write{"SELECT id FROM scopes WHERE id=$1 FOR UPDATE"}else{"SELECT id FROM scopes WHERE id=$1 FOR SHARE"},&[(scope,Type::BYTEA)]).await.map_err(|_|unavailable())?;
     let root=parent.unwrap_or_else(||scope.clone());
     if tx.query_typed_one("SELECT EXISTS(SELECT 1 FROM scopes WHERE (id=$1 OR id=$2) AND (deleted OR story_expires_at_ms<=floor(extract(epoch FROM statement_timestamp())*1000)::bigint))",&[(scope,Type::BYTEA),(&root,Type::BYTEA)]).await.map_err(|_|unavailable())?.get::<_,bool>(0){return Err(Error(axum::http::StatusCode::GONE,"scope_deleted"));}
@@ -92,8 +94,12 @@ async fn private_bot_allowed(tx:&Transaction<'_>,scope:&Vec<u8>,root:&Vec<u8>,id
 
 pub async fn effective(tx:&Transaction<'_>,scope:&Vec<u8>,root:&Vec<u8>,actor:&Vec<u8>)->Result<(i64,i64),Error>{
     let (membership,discussion)=tokio::join!(p::effective(tx,root,actor),Box::pin(crate::reports::discussion_permissions(tx,scope,actor,None)));
-    let (mut bits,rank)=membership?;
+    let (bits,rank)=membership?;
     if let Some(bits)=discussion?{return Ok((bits,rank))}
+    channel_permissions(tx,scope,root,actor,(bits,rank)).await
+}
+
+async fn channel_permissions(tx:&Transaction<'_>,scope:&Vec<u8>,root:&Vec<u8>,actor:&Vec<u8>,(mut bits,rank):(i64,i64))->Result<(i64,i64),Error>{
     if scope==root{let kind:String=tx.query_one("SELECT kind FROM scopes WHERE id=$1",&[root]).await.map_err(|_|unavailable())?.get(0);if kind!="community"{bits|=(1<<2)|(1<<7);}return Ok((bits,rank));}
     let channel=tx.query_typed_one("SELECT private,kind FROM scopes WHERE id=$1",&[(scope,Type::BYTEA)]).await.map_err(|_|unavailable())?;
     let private:bool=channel.get(0);
@@ -116,7 +122,9 @@ async fn require_inner(tx:&Transaction<'_>,scope:&Vec<u8>,root:&Vec<u8>,actor:&V
     if Box::pin(crate::reports::private_gate(tx,scope,actor,device,needed)).await?{return Ok(None);}
     if !crate::bot_commands::private_gate(tx,scope,root,actor,device,needed).await?{crate::bots::content_gate(tx,root,actor,device,needed).await?;}
     crate::direct::access(tx,root,actor,needed).await?;
-    let (bits,_)=effective(tx,scope,root,actor).await?;
+    // private_gate has already handled report discussions under the scope lock.
+    let membership=p::effective(tx,root,actor).await?;
+    let (bits,_)=channel_permissions(tx,scope,root,actor,membership).await?;
     if bits&needed!=needed||bits&p::VIEW==0{return Err(forbidden());}Ok(Some(bits))
 }
 
