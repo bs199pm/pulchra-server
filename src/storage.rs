@@ -1,6 +1,7 @@
 //! Ordered storage foundation. Only cryptographically verified API operations
 //! may call append. No network write route exists until identity/device gates do.
 //! Row-lock semantics: https://www.postgresql.org/docs/18/explicit-locking.html
+use tokio_postgres::types::Type;
 use crate::config::Config;
 
 // Scope alias s. A public channel shares the device admission for the entire
@@ -169,7 +170,7 @@ pub(crate) async fn connect_ready(config: &Config) -> Result<ReadyConnection> {
 }
 async fn check_connection(config: &Config) -> Result<ReadyConnection> {
     let connection = pooled_connection(config).await?;
-    let rows = connection.client.query("SELECT version, checksum, network_id FROM service_schema ORDER BY version", &[])
+    let rows = connection.client.query_typed("SELECT version, checksum, network_id FROM service_schema ORDER BY version", &[])
         .await.map_err(|_| "schema not initialized")?;
     validate_versions(&rows,config)?;
     if rows.len() != MIGRATIONS.len() { return Err("schema migration required"); }
@@ -200,7 +201,7 @@ pub(crate) async fn append_checked(transaction:&Transaction<'_>,input:&Validated
             THEN COALESCE(parent_id,id) END,community_channel_key IS NULL AND kind='community' AND parent_id IS NOT NULL
         ,",pending_category!(),",mls_source FROM scopes s WHERE id=$1 FOR UPDATE"), &[&input.scope])
         .await.map_err(|_| "scope lock failed")?.ok_or("forbidden")?;
-    if transaction.query_opt("SELECT m.role FROM memberships m JOIN scopes s ON m.scope_id=COALESCE(s.parent_id,s.id) WHERE s.id=$1 AND m.identity_id=$2", &[&input.scope, &input.identity])
+    if transaction.query_typed_opt("SELECT m.role FROM memberships m JOIN scopes s ON m.scope_id=COALESCE(s.parent_id,s.id) WHERE s.id=$1 AND m.identity_id=$2",&[(&input.scope,Type::BYTEA),(&input.identity,Type::BYTEA)])
         .await.map_err(|_| "authorization lookup failed")?.is_none()
     {
         return Err("forbidden");

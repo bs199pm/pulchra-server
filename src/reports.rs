@@ -1,4 +1,5 @@
 //! Explicit client-encrypted disclosure. Case authority never supplies decryption keys.
+use tokio_postgres::types::Type;
 use crate::{auth::{self,Error,invalid,unavailable},config::Config,storage,channels,conversations::{fixed,counter,fields,package,encrypted_message,forbidden,conflict}};
 use pulchra_server::{security::{digest,parse_id},wire::{CborValue as V,decode,DecodeLimits}};
 use axum::{Json,extract::{State,Path,Query,rejection::{JsonRejection,QueryRejection}},http::{HeaderMap,StatusCode}};
@@ -26,7 +27,7 @@ pub async fn discussion_create_authorize(tx:&Transaction<'_>,id:&Vec<u8>,root:&V
  if let Some(row)=tx.query_opt("SELECT discussion_scope_id FROM report_cases WHERE id=$1 AND discussion_scope_id IS NOT NULL",&[id]).await.map_err(|_|unavailable())?{if row.get::<_,Vec<u8>>(0)!=*scope{return Err(conflict())}}Ok(())
 }
 pub async fn discussion_permissions(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>,device:Option<&Vec<u8>>)->Result<Option<i64>,Error>{
- let Some(row)=tx.query_opt("SELECT id FROM report_cases WHERE discussion_scope_id=$1",&[scope]).await.map_err(|_|unavailable())? else{return Ok(None)};
+ let Some(row)=tx.query_typed_opt("SELECT id FROM report_cases WHERE discussion_scope_id=$1",&[(scope,Type::BYTEA)]).await.map_err(|_|unavailable())? else{return Ok(None)};
  let id:Vec<u8>=row.get(0);let c=case(tx,&id).await?;staff(tx,&id,&c,actor,device,false).await?;
  let writable=match staff(tx,&id,&c,actor,device,true).await{Ok(())=>true,Err(Error(status,_)) if status==StatusCode::FORBIDDEN=>false,Err(e)=>return Err(e)};
  Ok(Some(if writable{1|2|4|8|32|128|(1<<41)|(1<<42)|(1<<43)|(1<<45)|(1<<46)|(1<<47)|(1<<48)|(1<<49)}else{1}))
@@ -34,14 +35,14 @@ pub async fn discussion_permissions(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Ve
 // Called from channel authority; original sources cannot themselves be report scopes.
 pub async fn private_gate(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>,device:Option<&Vec<u8>>,needed:i64)->Result<bool,Error>{
  if let Some(bits)=discussion_permissions(tx,scope,actor,device).await?{if bits&needed!=needed{return Err(forbidden())}return Ok(true)}
- if tx.query_opt("SELECT id FROM report_cases WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?.is_none(){return Ok(false);}let c=case(tx,scope).await?;
+ if tx.query_typed_opt("SELECT id FROM report_cases WHERE id=$1",&[(scope,Type::BYTEA)]).await.map_err(|_|unavailable())?.is_none(){return Ok(false);}let c=case(tx,scope).await?;
  if actor==&c.reporter{let required=1|if needed&!1!=0{SUBMIT}else{0};if let Some(device)=device{channels::require_device(tx,&c.root,&c.root,actor,device,required).await?;}else{channels::require(tx,&c.root,&c.root,actor,required).await?;}sources_access(tx,scope,actor,device).await?;}else{staff(tx,scope,&c,actor,device,needed&!1!=0).await?;}Ok(true)
 }
 pub async fn operation_gate(tx:&Transaction<'_>,scope:&Vec<u8>,kind:&str,p:&BTreeMap<u64,V>)->Result<(),Error>{
- if tx.query_opt("SELECT id FROM report_cases WHERE discussion_scope_id=$1",&[scope]).await.map_err(|_|unavailable())?.is_some(){
+ if tx.query_typed_opt("SELECT id FROM report_cases WHERE discussion_scope_id=$1",&[(scope,Type::BYTEA)]).await.map_err(|_|unavailable())?.is_some(){
   if kind.starts_with("message.")||kind.starts_with("blob.")||matches!(kind,"channel.create"|"channel.grant"|"key.grant"|"key.provision"){return Ok(())}return Err(forbidden())
  }
- if tx.query_opt("SELECT id FROM report_cases WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?.is_none(){return Ok(());}
+ if tx.query_typed_opt("SELECT id FROM report_cases WHERE id=$1",&[(scope,Type::BYTEA)]).await.map_err(|_|unavailable())?.is_none(){return Ok(());}
  if !matches!(kind,"blob.reserve"|"blob.commit"|"blob.reference"|"blob.release"|"blob.abandon"|"key.grant"|"key.provision"|"message.delete"){return Err(forbidden());}
  if matches!(kind,"blob.release"|"blob.abandon"|"message.delete") {let id=fixed(&p[&0])?;if tx.query_one("SELECT EXISTS(SELECT 1 FROM report_images i JOIN blobs b ON b.id=i.blob_id WHERE i.case_id=$1 AND (i.blob_id=$2 OR b.source_sequence IN(SELECT sequence FROM object_versions WHERE scope_id=$1 AND object_id=$2)))",&[scope,&id]).await.map_err(|_|unavailable())?.get::<_,bool>(0){return Err(forbidden());}}Ok(())
 }

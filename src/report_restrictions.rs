@@ -1,4 +1,5 @@
 //! The server stores the minimum metadata needed to enforce a signed restriction.
+use tokio_postgres::types::Type;
 use crate::auth::{invalid,unavailable,Error};
 use crate::conversations::forbidden;
 use pulchra_server::{security::parse_id,wire::CborValue};
@@ -67,7 +68,7 @@ pub async fn apply(tx:&Transaction<'_>,case:&Vec<u8>,sequence:i64,root:&Vec<u8>,
     Ok(())
 }
 pub async fn denied(tx:&Transaction<'_>,root:&Vec<u8>,identity:&Vec<u8>,channel:Option<&Vec<u8>>)->Result<i64,Error>{
-    Ok(tx.query_one("SELECT COALESCE(bit_or(denied),0) FROM report_restrictions WHERE root_id=$1 AND subject=$2 AND (channel_id IS NULL OR channel_id=$3) AND reversed_at IS NULL AND (expires_at IS NULL OR expires_at>statement_timestamp())",&[root,identity,&channel]).await.map_err(|_|unavailable())?.get(0))
+    Ok(tx.query_typed_one("SELECT COALESCE(bit_or(denied),0) FROM report_restrictions WHERE root_id=$1 AND subject=$2 AND (channel_id IS NULL OR channel_id=$3) AND reversed_at IS NULL AND (expires_at IS NULL OR expires_at>statement_timestamp())",&[(root,Type::BYTEA),(identity,Type::BYTEA),(&channel,Type::BYTEA)]).await.map_err(|_|unavailable())?.get(0))
 }
 
 pub fn is_removal(wire:Option<&CborValue>)->bool{

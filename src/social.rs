@@ -1,4 +1,5 @@
 //! Directed PostgreSQL edges; pair revisions serialize blocks with follow intent.
+use tokio_postgres::types::Type;
 use crate::{auth::{self,Error,invalid,unavailable},config::Config,storage,conversations::{fixed,counter,forbidden,conflict}};
 use axum::{Json,extract::{State,Path,Query,rejection::{JsonRejection,QueryRejection}},http::{HeaderMap,StatusCode}};
 use pulchra_server::{security::{digest,parse_id,human_id},wire::{CborValue as V,decode,DecodeLimits}};
@@ -9,7 +10,7 @@ use tokio_postgres::Transaction;
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
 pub(crate) struct Signed{record:String,ed25519:String,ml_dsa65:String}
-pub async fn blocked(tx:&Transaction<'_>,a:&Vec<u8>,b:&Vec<u8>)->Result<bool,Error>{Ok(tx.query_one("SELECT EXISTS(SELECT 1 FROM social_edges WHERE kind='block' AND((actor=$1 AND target=$2)OR(actor=$2 AND target=$1)))",&[a,b]).await.map_err(|_|unavailable())?.get(0))}
+pub async fn blocked(tx:&Transaction<'_>,a:&Vec<u8>,b:&Vec<u8>)->Result<bool,Error>{Ok(tx.query_typed_one("SELECT EXISTS(SELECT 1 FROM social_edges WHERE kind='block' AND((actor=$1 AND target=$2)OR(actor=$2 AND target=$1)))",&[(a,Type::BYTEA),(b,Type::BYTEA)]).await.map_err(|_|unavailable())?.get(0))}
 fn pair_ids(a:&Vec<u8>,b:&Vec<u8>)->(Vec<u8>,Vec<u8>){if a<b{(a.clone(),b.clone())}else{(b.clone(),a.clone())}}
 pub(crate) async fn policy_lock(tx:&Transaction<'_>,identity:&Vec<u8>,write:bool)->Result<(),Error>{let id=i64::from_be_bytes(digest(&[b"social-policy",identity])[..8].try_into().map_err(|_|invalid())?);tx.query_one(if write{"SELECT pg_advisory_xact_lock($1)"}else{"SELECT pg_advisory_xact_lock_shared($1)"},&[&id]).await.map_err(|_|unavailable())?;Ok(())}
 pub async fn update(State(config):State<Arc<Config>>,headers:HeaderMap,request:Result<Json<Signed>,JsonRejection>)->Result<(StatusCode,Json<Value>),Error>{
@@ -116,7 +117,7 @@ pub async fn edges(State(config):State<Arc<Config>>,headers:HeaderMap,Path(id):P
 
 pub async fn pair_lock(tx:&Transaction<'_>,a:&Vec<u8>,b:&Vec<u8>,write:bool)->Result<(),Error>{
     if a==b{return Ok(());}let (low,high)=pair_ids(a,b);let lock=i64::from_be_bytes(digest(&[b"social-pair",&low,&high])[..8].try_into().map_err(|_|invalid())?);
-    tx.query_one(if write{"SELECT pg_advisory_xact_lock($1)"}else{"SELECT pg_advisory_xact_lock_shared($1)"},&[&lock]).await.map_err(|_|unavailable())?;Ok(())
+    tx.query_typed_one(if write{"SELECT pg_advisory_xact_lock($1)"}else{"SELECT pg_advisory_xact_lock_shared($1)"},&[(&lock,Type::INT8)]).await.map_err(|_|unavailable())?;Ok(())
 }
 #[derive(Deserialize)]
 pub struct PolicyQuery { #[serde(default)] stories:bool }

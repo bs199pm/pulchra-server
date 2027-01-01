@@ -1,5 +1,6 @@
 //! Current role projections; permission bits and delegation rules preserve the
 //! original community_admin model/evaluator, without peer materialization.
+use tokio_postgres::types::Type;
 use crate::auth::{Error,invalid,unavailable};
 use crate::conversations::{fixed,counter,package,fields,forbidden,conflict};
 use pulchra_server::wire::CborValue as V;
@@ -41,10 +42,17 @@ pub(crate) async fn affects_view(tx:&Transaction<'_>,scope:&Vec<u8>,kind:&str,p:
 }
 
 pub async fn effective(tx:&Transaction<'_>,scope:&Vec<u8>,identity:&Vec<u8>)->Result<(i64,i64),Error> {
-    let member=tx.query_opt("SELECT m.role,i.permissions,i.role_position FROM memberships m LEFT JOIN bot_installations i ON i.scope_id=m.scope_id AND i.identity_id=m.identity_id AND i.active AND i.member_content WHERE m.scope_id=$1 AND m.identity_id=$2",&[scope,identity]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;
+    let member=tx.query_typed_opt("SELECT m.role,i.permissions,i.role_position FROM memberships m LEFT JOIN bot_installations i ON i.scope_id=m.scope_id AND i.identity_id=m.identity_id AND i.active AND i.member_content WHERE m.scope_id=$1 AND m.identity_id=$2",&[(scope,Type::BYTEA),(identity,Type::BYTEA)]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;
     if member.get::<_,String>(0)=="owner" {return Ok((ALL,4294967295));}
-    let roles=tx.query("SELECT r.permissions,r.position FROM roles r JOIN role_assignments a ON a.scope_id=r.scope_id AND a.role_id=r.id WHERE a.scope_id=$1 AND a.identity_id=$2",&[scope,identity]).await.map_err(|_|unavailable())?;
-    let everyone=special(tx,scope,"protected:1").await?;
+    // Independent reads on the same locked scope can share a database round trip.
+    let params:[(&(dyn tokio_postgres::types::ToSql+Sync),Type);2]=[(scope,Type::BYTEA),(identity,Type::BYTEA)];
+    let (roles,everyone,denied)=tokio::join!(
+        tx.query_typed("SELECT r.permissions,r.position FROM roles r JOIN role_assignments a ON a.scope_id=r.scope_id AND a.role_id=r.id WHERE a.scope_id=$1 AND a.identity_id=$2",&params),
+        special(tx,scope,"protected:1"),
+        crate::report_restrictions::denied(tx,scope,identity,None)
+    );
+    let roles=roles.map_err(|_|unavailable())?;
+    let everyone=everyone?;
     let mut permissions=everyone.2;let mut highest=everyone.0;
     for role in roles {permissions|=role.get::<_,i64>(0);highest=highest.max(role.get(1));}
     if permissions&ADMIN!=0 {permissions=ALL;}
@@ -54,7 +62,7 @@ pub async fn effective(tx:&Transaction<'_>,scope:&Vec<u8>,identity:&Vec<u8>)->Re
         permissions=grant;
         highest=member.get::<_,i64>(2);
     }
-    let denied=crate::report_restrictions::denied(tx,scope,identity,None).await?;
+    let denied=denied?;
     Ok((permissions & !denied,highest))
 }
 
@@ -152,13 +160,17 @@ pub async fn apply(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>,kind:&str,p
             }
             // Assigning a deny and withdrawing a grant can both remove View.
             // Keep independent grants and let the pending MLS exit fence writes.
-            tx.execute(concat!("DELETE FROM channel_audience a USING scopes s,channel_overwrites co
+            // The role event wakes the parent, but the remaining channel
+            // readers must also sync to finish the exit before a regrant.
+            tx.execute(concat!("WITH removed AS (DELETE FROM channel_audience a USING scopes s,channel_overwrites co
                 WHERE a.scope_id=s.id AND s.parent_id=$1 AND s.community_channel_key IS NULL AND s.kind='community' AND a.identity_id=$3
                 AND co.scope_id=s.id AND co.subject_kind=1 AND co.subject_id=$2 AND ((CASE WHEN $4::boolean THEN co.deny_bits ELSE co.allow_bits END) & 1)=1
                 AND NOT EXISTS(SELECT 1 FROM report_cases WHERE discussion_scope_id=s.id)
                 AND NOT EXISTS(SELECT 1 FROM operation_receipts r WHERE r.scope_id=s.id AND r.sequence=1 AND r.identity_id=$3)
                 AND NOT EXISTS(SELECT 1 FROM channel_overwrites o WHERE o.scope_id=s.id AND o.subject_kind=2 AND o.subject_id=$3 AND (o.allow_bits & 1)=1)
-                AND NOT ",crate::channels::implicit_view!("$3")," AND NOT ",crate::channels::role_view!("$3")),&[scope,&id,&target,&(kind=="role.assign")]).await.map_err(|_|unavailable())?;
+                AND NOT ",crate::channels::implicit_view!("$3")," AND NOT ",crate::channels::role_view!("$3"),"
+                RETURNING a.scope_id)
+                SELECT pg_notify('pulchra_scope_change',encode(scope_id,'hex')) FROM removed"),&[scope,&id,&target,&(kind=="role.assign")]).await.map_err(|_|unavailable())?;
         },
         _=>return Err(invalid()),
     }
@@ -170,7 +182,7 @@ fn bot_bytes(id:&str)->Result<Vec<u8>,Error>{pulchra_server::security::parse_id(
 fn valid_role_ref(id:&str)->Result<(),Error>{if id=="protected:1"{return Ok(())}if id.starts_with("bot:"){bot_bytes(id)?;}else{role_bytes(id)?;}Ok(())}
 async fn special(tx:&Transaction<'_>,scope:&Vec<u8>,id:&str)->Result<(i64,i64,i64),Error>{
  let kind=if id=="protected:1"{1i16}else{5};
- let row=tx.query_opt("SELECT position,revision,permissions FROM protected_role_metadata WHERE scope_id=$1 AND kind=$2",&[scope,&kind]).await.map_err(|_|unavailable())?;
+ let row=tx.query_typed_opt("SELECT position,revision,permissions FROM protected_role_metadata WHERE scope_id=$1 AND kind=$2",&[(scope,Type::BYTEA),(&kind,Type::INT2)]).await.map_err(|_|unavailable())?;
  Ok(row.map(|r|(r.get(0),r.get(1),r.get(2))).unwrap_or(if kind==1{(0,0,EVERYONE)}else{(4294967295,0,ALL)}))
 }
 async fn role_state(tx:&Transaction<'_>,scope:&Vec<u8>,id:&str)->Result<(i64,i64,i64),Error>{

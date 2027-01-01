@@ -1,4 +1,5 @@
 //! Signed central authority. Ciphertext is opaque; recipients validate and open it.
+use tokio_postgres::types::Type;
 use crate::{auth::{self,Error,invalid,unavailable},config::Config,storage::{self,ValidatedAppend}};
 use axum::{Json,extract::{State,Path,Query,rejection::{JsonRejection,QueryRejection}},http::{HeaderMap,StatusCode}};
 use base64::{Engine,engine::general_purpose::STANDARD};
@@ -241,8 +242,8 @@ pub(crate) async fn apply_operation(config:&Config,headers:&HeaderMap,request:En
     if kind=="bot.accept"||kind=="member.leave"{crate::permissions::effective(&tx,&root,&identity).await?;}else{crate::channels::require_device(&tx,&scope,&root,&identity,&device,needed).await?;}
     if scope!=root&&(kind.starts_with("bot.")||kind.starts_with("role.")||kind.starts_with("invite.")||kind=="owner.transfer"||kind=="member.leave"||kind=="community.delete"||kind=="member.remove"||kind=="member.unban"||kind=="conversation.create"){return Err(invalid());}
     if kind=="channel.delete"&&(scope==root||tx.query_one("SELECT kind FROM scopes WHERE id=$1",&[&scope]).await.map_err(|_|unavailable())?.get::<_,String>(0)!="community"){return Err(invalid());}
-    let membership=tx.query_opt("SELECT role FROM memberships WHERE scope_id=$1 AND identity_id=$2",&[&root,&identity]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;
-    let retried=tx.query_opt("SELECT operation_id FROM operation_receipts WHERE identity_id=$1 AND device_id=$2 AND operation_id=$3",&[&identity,&device,&operation]).await.map_err(|_|unavailable())?.is_some();
+    let membership=tx.query_typed_opt("SELECT role FROM memberships WHERE scope_id=$1 AND identity_id=$2",&[(&root,Type::BYTEA),(&identity,Type::BYTEA)]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;
+    let retried=tx.query_typed_opt("SELECT operation_id FROM operation_receipts WHERE identity_id=$1 AND device_id=$2 AND operation_id=$3",&[(&identity,Type::BYTEA),(&device,Type::BYTEA),(&operation,Type::BYTEA)]).await.map_err(|_|unavailable())?.is_some();
     if !retried && matches!(kind.as_str(),"mls.device"|"mls.bind"){
         if kind=="mls.bind"{
             if scope==root{return Err(invalid())}
@@ -275,7 +276,7 @@ pub(crate) async fn apply_operation(config:&Config,headers:&HeaderMap,request:En
     if kind=="offence.publish"{crate::community_offences::authorize(&tx,&scope,&root,&identity,payload,retried).await?;}
     if kind=="message.delete"||kind=="blob.cleanup"||kind=="message.react-cleanup"{crate::objects::cleanup_authorize(&tx,&root,&scope,&identity,kind,payload,retried).await?;}
     if !anonymous&&!retried&&matches!(kind.as_str(),"message.append"|"message.reply"){
-        if tx.query_one("SELECT anonymous_only FROM scopes WHERE id=$1",&[&scope]).await.map_err(|_|unavailable())?.get::<_,bool>(0){return Err(Error(StatusCode::FORBIDDEN,"anonymous_post_required"));}
+        if tx.query_typed_one("SELECT anonymous_only FROM scopes WHERE id=$1",&[(&scope,Type::BYTEA)]).await.map_err(|_|unavailable())?.get::<_,bool>(0){return Err(Error(StatusCode::FORBIDDEN,"anonymous_post_required"));}
     }
     if anonymous&&!retried{crate::anonymous::attachments(&tx,&scope,kind,payload).await?;}
     if kind.starts_with("invite.") {
@@ -574,17 +575,16 @@ pub(crate) async fn events(State(config):State<Arc<Config>>,headers:HeaderMap,Pa
         FROM scopes s WHERE id=$1 FOR SHARE"),&[&scope]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;
     let head:i64=state.get(0);let floor:i64=state.get(1);
     if after<floor||after>head {return Err(Error(StatusCode::GONE,"resync_required"));}
-    let rows=tx.query("SELECT e.sequence,e.record,e.ed_signature,e.ml_signature,e.redacted_by,e.original_digest,t.record,t.ed_signature,t.ml_signature,e.accepted_at_ms,h.object_id,l.object_id,l.expires_at_ms FROM events e
+    let rows=tx.query_typed("SELECT e.sequence,e.record,e.ed_signature,e.ml_signature,e.redacted_by,e.original_digest,t.record,t.ed_signature,t.ml_signature,e.accepted_at_ms,h.object_id,l.object_id,l.expires_at_ms FROM events e
         LEFT JOIN object_versions v ON v.scope_id=e.scope_id AND v.sequence=e.sequence
         LEFT JOIN message_lifetimes l ON l.scope_id=v.scope_id AND l.object_id=v.object_id AND l.expires_at_ms IS NOT NULL
-        LEFT JOIN hidden_content_sequences h ON h.scope_id=e.scope_id AND h.sequence=e.sequence LEFT JOIN events t ON t.scope_id=e.scope_id AND t.sequence=e.redacted_by WHERE e.scope_id=$1 AND e.sequence>$2 AND e.sequence<=$3 ORDER BY e.sequence LIMIT $4",&[&scope,&after,&head,&i64::from(page.limit)]).await.map_err(|_|unavailable())?;
+        LEFT JOIN hidden_content_sequences h ON h.scope_id=e.scope_id AND h.sequence=e.sequence LEFT JOIN events t ON t.scope_id=e.scope_id AND t.sequence=e.redacted_by WHERE e.scope_id=$1 AND e.sequence>$2 AND e.sequence<=$3 ORDER BY e.sequence LIMIT $4",&[(&scope,Type::BYTEA),(&after,Type::INT8),(&head,Type::INT8),(&i64::from(page.limit),Type::INT8)]).await.map_err(|_|unavailable())?;
     let start=crate::direct::history_start(&tx,&scope,&actor.identity.to_vec()).await?;
     // Welcome already authenticates the tree through this membership's
     // admission. Keep the signed events for policy and history replay.
     let mls_after=if page.mls && scope!=root {
-        tx.query_opt("SELECT p.sequence FROM recipient_packages p JOIN scopes s ON s.id=p.scope_id
-            WHERE p.scope_id=$1 AND p.device_id=$2 AND s.community_channel_key IS NULL AND s.kind='community' ORDER BY p.sequence LIMIT 1",
-            &[&scope,&actor.device.to_vec()]).await.map_err(|_|unavailable())?.map(|row|row.get::<_,i64>(0))
+        tx.query_typed_opt("SELECT p.sequence FROM recipient_packages p JOIN scopes s ON s.id=p.scope_id
+            WHERE p.scope_id=$1 AND p.device_id=$2 AND s.community_channel_key IS NULL AND s.kind='community' ORDER BY p.sequence LIMIT 1",&[(&scope,Type::BYTEA),(&actor.device.to_vec(),Type::BYTEA)]).await.map_err(|_|unavailable())?.map(|row|row.get::<_,i64>(0))
     }else if page.mls && scope==root {
         tx.query_opt("SELECT COALESCE((SELECT min(p.sequence) FROM recipient_packages p WHERE p.scope_id=m.scope_id AND p.device_id=$3 AND p.sequence>=m.admitted_sequence),m.admitted_sequence) FROM memberships m
             JOIN scopes s ON s.id=m.scope_id WHERE s.id=$1 AND s.kind='community' AND m.identity_id=$2",

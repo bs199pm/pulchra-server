@@ -1,3 +1,4 @@
+use tokio_postgres::types::Type;
 use crate::{config::Config,storage};
 use axum::{Json,extract::{State,rejection::JsonRejection},http::{HeaderMap,StatusCode},response::{IntoResponse,Response}};
 use base64::{Engine,engine::general_purpose::STANDARD};
@@ -214,7 +215,7 @@ pub(crate) async fn authenticate(tx:&Transaction<'_>,config:&Config,headers:&Hea
     let value=headers.get("authorization").and_then(|header|header.to_str().ok()).and_then(|header|header.strip_prefix("Bearer ")).ok_or_else(unauthorized)?;
     let token=bytes(value,Some(32)).map_err(|_|unauthorized())?;
     let hash=digest(&[&token]).to_vec();
-    let row=tx.query_opt("SELECT a.root_ed,a.root_ml,d.certificate,d.identity_id,d.id FROM remote_sessions s JOIN devices d ON s.device_id=d.id JOIN accounts a ON a.id=d.identity_id WHERE s.token_hash=$1 AND s.expires_at>$2 AND a.active AND d.active FOR SHARE OF a,d,s",&[&hash,&now()?])
+    let row=tx.query_typed_opt("SELECT a.root_ed,a.root_ml,d.certificate,d.identity_id,d.id FROM remote_sessions s JOIN devices d ON s.device_id=d.id JOIN accounts a ON a.id=d.identity_id WHERE s.token_hash=$1 AND s.expires_at>$2 AND a.active AND d.active FOR SHARE OF a,d,s",&[(&hash,Type::BYTEA),(&now()?,Type::INT8)])
         .await.map_err(|_|unavailable())?.ok_or_else(unauthorized)?;
     let root=PublicKey::new(&row.get::<_,Vec<u8>>(0),&row.get::<_,Vec<u8>>(1)).map_err(|_|unavailable())?;
     let certificate=verify_certificate(&row.get::<_,Vec<u8>>(2),&root,&network(config)).map_err(|_|unavailable())?;

@@ -1,3 +1,4 @@
+use tokio_postgres::types::Type;
 use crate::{auth::{self,Error,invalid,unavailable},conversations::{fixed,fields,package,forbidden,conflict},social,channels,config::Config,storage};
 use pulchra_server::{wire::CborValue as V,security::{parse_id,human_id}};
 use std::{collections::BTreeMap,sync::Arc};
@@ -10,15 +11,15 @@ pub fn validate(kind:&str,p:&BTreeMap<u64,V>)->Result<(),Error>{match kind{
         if let Some(policy)=p.get(&3){invite_policy(policy)?;}fixed(&p[&0])?;fixed(&p[&1])?;package(&p[&2])?;},
     "dm.accept"|"dm.ignore"=>fields(p,0)?,_=>return Err(invalid()),}Ok(())}
 pub async fn access(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>,needed:i64)->Result<(),Error>{
-    let row=tx.query_one("SELECT kind,owner_identity FROM scopes WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?;let kind:String=row.get(0);if kind=="community"{return Ok(());}let owner:Vec<u8>=row.get(1);
+    let row=tx.query_typed_one("SELECT kind,owner_identity FROM scopes WHERE id=$1",&[(scope,Type::BYTEA)]).await.map_err(|_|unavailable())?;let kind:String=row.get(0);if kind=="community"{return Ok(());}let owner:Vec<u8>=row.get(1);
     if kind=="post"{return crate::posts::access(tx,scope,actor).await;}
     if kind=="profile"{return crate::profile_chat::access(tx,scope,actor,needed).await;}
-    let accepted:bool=tx.query_opt("SELECT accepted FROM memberships WHERE scope_id=$1 AND identity_id=$2",&[scope,actor]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?.get(0);if needed&2!=0&&!accepted{return Err(Error(axum::http::StatusCode::FORBIDDEN,"DM_MEMBERSHIP_PENDING"));}
-    let targets=if kind=="direct"{tx.query("SELECT identity_id FROM memberships WHERE scope_id=$1 ORDER BY identity_id LIMIT 2",&[scope]).await.map_err(|_|unavailable())?.iter().map(|r|r.get::<_,Vec<u8>>(0)).collect()}else{vec![owner]};
+    let accepted:bool=tx.query_typed_opt("SELECT accepted FROM memberships WHERE scope_id=$1 AND identity_id=$2",&[(scope,Type::BYTEA),(actor,Type::BYTEA)]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?.get(0);if needed&2!=0&&!accepted{return Err(Error(axum::http::StatusCode::FORBIDDEN,"DM_MEMBERSHIP_PENDING"));}
+    let targets=if kind=="direct"{tx.query_typed("SELECT identity_id FROM memberships WHERE scope_id=$1 ORDER BY identity_id LIMIT 2",&[(scope,Type::BYTEA)]).await.map_err(|_|unavailable())?.iter().map(|r|r.get::<_,Vec<u8>>(0)).collect()}else{vec![owner]};
     for target in targets{social::pair_lock(tx,actor,&target,false).await?;if social::blocked(tx,actor,&target).await?{return Err(Error(axum::http::StatusCode::FORBIDDEN,"DM_PAIR_BLOCKED"));}}Ok(())
 }
 pub async fn kind_gate(tx:&Transaction<'_>,scope:&Vec<u8>,operation:&str)->Result<(),Error>{
-    let row=tx.query_one("SELECT kind,archived_direct FROM scopes WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?;
+    let row=tx.query_typed_one("SELECT kind,archived_direct FROM scopes WHERE id=$1",&[(scope,Type::BYTEA)]).await.map_err(|_|unavailable())?;
     let kind:String=row.get(0);
     if row.get::<_,bool>(1) && matches!(operation,"dm.invite"|"message.append"|"message.reply"){return Err(forbidden());}
     if kind=="post"{if !matches!(operation,"post.create"|"post.join"|"post.audience"|"post.share"|"message.append"|"message.edit"|"message.delete"|"message.react"|"message.pin"|"community.delete")&&!operation.starts_with("blob.")&&!operation.starts_with("key."){return Err(invalid());}return Ok(());}
@@ -89,7 +90,7 @@ pub async fn admit(tx:&Transaction<'_>,scope:&Vec<u8>,recipient:&Vec<u8>,sequenc
 }
 
 pub async fn history_start(tx:&Transaction<'_>,scope:&Vec<u8>,actor:&Vec<u8>)->Result<i64,Error>{
-    Ok(tx.query_one("SELECT COALESCE(channel_history_start($1,$2),(SELECT history_start FROM memberships WHERE scope_id=$1 AND identity_id=$2),0)",&[scope,actor]).await.map_err(|_|unavailable())?.get(0))
+    Ok(tx.query_typed_one("SELECT COALESCE(channel_history_start($1,$2),(SELECT history_start FROM memberships WHERE scope_id=$1 AND identity_id=$2),0)",&[(scope,Type::BYTEA),(actor,Type::BYTEA)]).await.map_err(|_|unavailable())?.get(0))
 }
 pub async fn visible_object(tx:&Transaction<'_>,scope:&Vec<u8>,object:&Vec<u8>,start:i64)->Result<bool,Error>{
     Ok(start==0 || tx.query_opt("SELECT 1 FROM object_versions WHERE scope_id=$1 AND object_id=$2 AND sequence<$3 LIMIT 1",&[scope,object,&start]).await.map_err(|_|unavailable())?.is_none())

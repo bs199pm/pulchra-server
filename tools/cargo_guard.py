@@ -529,7 +529,10 @@ def bounded_cargo(lane: str, arguments: Sequence[str], cache: Path, target: Path
     # Release binaries must not embed the builder's home or checkout paths.
     if "--release" in arguments:
         encoded = env.get("CARGO_ENCODED_RUSTFLAGS")
-        flags = encoded.split("\x1f") if encoded else env.get("RUSTFLAGS", "").split()
+        flags = encoded.split("\x1f") if encoded is not None else env.get("RUSTFLAGS", "").split()
+        # Match release.py before path remapping so verification reuses its artifacts.
+        if flags[-2:] != ["-D", "warnings"]:
+            flags.extend(["-D", "warnings"])
         paths = [Path.home(), Path(env.get("CARGO_HOME", Path.home() / ".cargo")), root]
         for source, replacement in zip(paths, ("/build/home", "/build/cargo", "/build/source")):
             for prefix in dict.fromkeys((str(source), source.as_posix())):

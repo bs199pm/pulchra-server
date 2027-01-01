@@ -1,3 +1,4 @@
+use tokio_postgres::types::Type;
 use crate::{auth::{self,Error,invalid,unavailable},config::Config,storage,permissions as p};
 use crate::conversations::{fixed,counter,package,fields,forbidden,conflict};
 use pulchra_server::{security::{parse_id,human_id},wire::CborValue as V};
@@ -73,12 +74,12 @@ pub(crate) use private_candidate;
 /// Parent is immutable. Always lock parent before child, so changes to community
 /// roles/membership cannot race an authorization decision or a child commit.
 pub async fn lock(tx:&Transaction<'_>,scope:&Vec<u8>,write:bool)->Result<Vec<u8>,Error>{
-    let row=tx.query_opt("SELECT parent_id FROM scopes WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;
+    let row=tx.query_typed_opt("SELECT parent_id FROM scopes WHERE id=$1",&[(scope,Type::BYTEA)]).await.map_err(|_|unavailable())?.ok_or_else(forbidden)?;
     let parent:Option<Vec<u8>>=row.get(0);
-    if let Some(parent)=&parent {tx.query_one("SELECT id FROM scopes WHERE id=$1 FOR SHARE",&[parent]).await.map_err(|_|unavailable())?;}
-    tx.query_one(if write{"SELECT id FROM scopes WHERE id=$1 FOR UPDATE"}else{"SELECT id FROM scopes WHERE id=$1 FOR SHARE"},&[scope]).await.map_err(|_|unavailable())?;
+    if let Some(parent)=&parent {tx.query_typed_one("SELECT id FROM scopes WHERE id=$1 FOR SHARE",&[(parent,Type::BYTEA)]).await.map_err(|_|unavailable())?;}
+    tx.query_typed_one(if write{"SELECT id FROM scopes WHERE id=$1 FOR UPDATE"}else{"SELECT id FROM scopes WHERE id=$1 FOR SHARE"},&[(scope,Type::BYTEA)]).await.map_err(|_|unavailable())?;
     let root=parent.unwrap_or_else(||scope.clone());
-    if tx.query_one("SELECT EXISTS(SELECT 1 FROM scopes WHERE (id=$1 OR id=$2) AND (deleted OR story_expires_at_ms<=floor(extract(epoch FROM statement_timestamp())*1000)::bigint))",&[scope,&root]).await.map_err(|_|unavailable())?.get::<_,bool>(0){return Err(Error(axum::http::StatusCode::GONE,"scope_deleted"));}
+    if tx.query_typed_one("SELECT EXISTS(SELECT 1 FROM scopes WHERE (id=$1 OR id=$2) AND (deleted OR story_expires_at_ms<=floor(extract(epoch FROM statement_timestamp())*1000)::bigint))",&[(scope,Type::BYTEA),(&root,Type::BYTEA)]).await.map_err(|_|unavailable())?.get::<_,bool>(0){return Err(Error(axum::http::StatusCode::GONE,"scope_deleted"));}
     Ok(root)
 }
 
@@ -90,15 +91,16 @@ async fn private_bot_allowed(tx:&Transaction<'_>,scope:&Vec<u8>,root:&Vec<u8>,id
 }
 
 pub async fn effective(tx:&Transaction<'_>,scope:&Vec<u8>,root:&Vec<u8>,actor:&Vec<u8>)->Result<(i64,i64),Error>{
-    let (mut bits,rank)=p::effective(tx,root,actor).await?;
-    if let Some(bits)=Box::pin(crate::reports::discussion_permissions(tx,scope,actor,None)).await?{return Ok((bits,rank))}
+    let (membership,discussion)=tokio::join!(p::effective(tx,root,actor),Box::pin(crate::reports::discussion_permissions(tx,scope,actor,None)));
+    let (mut bits,rank)=membership?;
+    if let Some(bits)=discussion?{return Ok((bits,rank))}
     if scope==root{let kind:String=tx.query_one("SELECT kind FROM scopes WHERE id=$1",&[root]).await.map_err(|_|unavailable())?.get(0);if kind!="community"{bits|=(1<<2)|(1<<7);}return Ok((bits,rank));}
-    let channel=tx.query_one("SELECT private,kind FROM scopes WHERE id=$1",&[scope]).await.map_err(|_|unavailable())?;
+    let channel=tx.query_typed_one("SELECT private,kind FROM scopes WHERE id=$1",&[(scope,Type::BYTEA)]).await.map_err(|_|unavailable())?;
     let private:bool=channel.get(0);
-    if private&&tx.query_opt("SELECT identity_id FROM channel_audience WHERE scope_id=(SELECT COALESCE(mls_source,id) FROM scopes WHERE id=$1) AND identity_id=$2",&[scope,actor]).await.map_err(|_|unavailable())?.is_none(){return Err(forbidden());}
+    if private&&tx.query_typed_opt("SELECT identity_id FROM channel_audience WHERE scope_id=(SELECT COALESCE(mls_source,id) FROM scopes WHERE id=$1) AND identity_id=$2",&[(scope,Type::BYTEA),(actor,Type::BYTEA)]).await.map_err(|_|unavailable())?.is_none(){return Err(forbidden());}
     if private && channel.get::<_,String>(1)=="community" && !private_bot_allowed(tx,scope,root,actor).await?{return Err(forbidden())}
     if bits&p::ADMIN==0 {
-        let rows=tx.query("SELECT subject_kind,allow_bits,deny_bits FROM channel_overwrites o WHERE scope_id=$1 AND (subject_kind=0 OR (subject_kind=2 AND subject_id=$2) OR (subject_kind=1 AND EXISTS(SELECT 1 FROM role_assignments a WHERE a.scope_id=$3 AND a.identity_id=$2 AND a.role_id=o.subject_id))) ORDER BY subject_kind",&[scope,actor,root]).await.map_err(|_|unavailable())?;
+        let rows=tx.query_typed("SELECT subject_kind,allow_bits,deny_bits FROM channel_overwrites o WHERE scope_id=$1 AND (subject_kind=0 OR (subject_kind=2 AND subject_id=$2) OR (subject_kind=1 AND EXISTS(SELECT 1 FROM role_assignments a WHERE a.scope_id=$3 AND a.identity_id=$2 AND a.role_id=o.subject_id))) ORDER BY subject_kind",&[(scope,Type::BYTEA),(actor,Type::BYTEA),(root,Type::BYTEA)]).await.map_err(|_|unavailable())?;
         for stage in 0i16..=2 {let mut allow=0;let mut deny=0;for row in &rows {if row.get::<_,i16>(0)==stage{allow|=row.get::<_,i64>(1);deny|=row.get::<_,i64>(2);}}bits=(bits&!deny)|allow;}
     }
     bits &= !crate::report_restrictions::denied(tx,root,actor,Some(scope)).await?;
@@ -126,10 +128,12 @@ pub async fn message_cooldown(tx:&Transaction<'_>,scope:&Vec<u8>,root:&Vec<u8>,a
     if row.get::<_,String>(0)!="community"{return Ok(())}
     let seconds:i32=row.get(1);
     let now:i64=tx.query_one("SELECT floor(extract(epoch from clock_timestamp())*1000)::bigint",&[]).await.map_err(|_|unavailable())?.get(0);
-    let prior=tx.query_opt("SELECT accepted_at_ms FROM channel_message_cooldowns WHERE scope_id=$1 AND identity_id=$2",&[scope,actor]).await.map_err(|_|unavailable())?;
-    let (permissions,_)=effective(tx,scope,root,actor).await?;
-    if seconds>0&&permissions&(1i64<<48)==0&&prior.is_some_and(|row|now.saturating_sub(row.get::<_,i64>(0))<i64::from(seconds)*1000){
-        return Err(Error(axum::http::StatusCode::TOO_MANY_REQUESTS,"slowmode"));
+    if seconds>0 {
+        let prior=tx.query_typed_opt("SELECT accepted_at_ms FROM channel_message_cooldowns WHERE scope_id=$1 AND identity_id=$2",&[(scope,Type::BYTEA),(actor,Type::BYTEA)]).await.map_err(|_|unavailable())?;
+        let (permissions,_)=effective(tx,scope,root,actor).await?;
+        if permissions&(1i64<<48)==0&&prior.is_some_and(|row|now.saturating_sub(row.get::<_,i64>(0))<i64::from(seconds)*1000){
+            return Err(Error(axum::http::StatusCode::TOO_MANY_REQUESTS,"slowmode"));
+        }
     }
     tx.execute("INSERT INTO channel_message_cooldowns(scope_id,identity_id,accepted_at_ms) VALUES($1,$2,$3) ON CONFLICT(scope_id,identity_id) DO UPDATE SET accepted_at_ms=GREATEST(channel_message_cooldowns.accepted_at_ms,EXCLUDED.accepted_at_ms)",&[scope,actor,&now]).await.map_err(|_|unavailable())?;
     Ok(())
